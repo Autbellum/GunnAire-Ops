@@ -373,15 +373,15 @@ class AppleAuthenticationTests(unittest.TestCase):
         now = int(time.time())
         other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         invalid_notifications = [
-            self.account_notification(audience="wrong.client"),
-            self.account_notification(issuer="https://example.invalid"),
-            self.account_notification(issued_at=now + 301),
-            self.account_notification(event_time=now + 301),
-            self.account_notification(event_type="unexpected-event"),
-            self.account_notification(signing_key=other_key),
+            ("wrong-audience", self.account_notification(audience="wrong.client")),
+            ("wrong-issuer", self.account_notification(issuer="https://example.invalid")),
+            ("future-issued-at", self.account_notification(issued_at=now + 3600)),
+            ("future-event-time", self.account_notification(event_time=now + 3600)),
+            ("unsupported-event", self.account_notification(event_type="unexpected-event")),
+            ("wrong-signing-key", self.account_notification(signing_key=other_key)),
         ]
-        for notification in invalid_notifications:
-            with self.subTest(notification=notification[-12:]):
+        for case, notification in invalid_notifications:
+            with self.subTest(case=case):
                 status, payload = self.post_account_notification(notification)
                 self.assertEqual(status, 401)
                 self.assertEqual(payload["error"], "Apple account notification verification failed")
