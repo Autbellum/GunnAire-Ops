@@ -1665,3 +1665,36 @@ at the start of every turn; append to it rather than rewriting it.
   Open question for root, unchanged: with `2026100501` on main carrying the release, is PR #27
   still the integration target or superseded? If superseded, its CI cycles are not worth
   chasing.
+- 2026-10-11 Claude (cloud): bumped to build 2026101101 (six occurrences) and added
+  `generated/release-2026101101.sh`. A new number because this session cannot query App Store
+  Connect to tell whether 2026100501 was ever uploaded; a higher number is valid either way. Main
+  6e27407 CI failed two iPad UI tests (inventory offline setup — the known hang PR #96 contains —
+  and invoice composer bundle editing), but its tree is identical to PR #28 head 63ec8a4, which
+  passed all three native jobs (run 37391841664). Eric runs the script on the Mac after merging.
+
+- 2026-10-10 Claude, Autofix event on PR #27 (conflicts with `main` at head `e518d95`).
+  Resolved locally and verified, then DELIBERATELY NOT PUSHED. Codex's coordination checkpoint of
+  2026-10-06, which Eric authorized, said not to continue Autofix on PR #27 unless Eric confirms it
+  is still an integration target. Autofix has no knowledge of that question, and a push here starts
+  a fresh ~2.5 h native cycle (two iPad shards) over 168 changed files on a PR that is still a
+  DRAFT. The conflict itself needed no product decision; whether to spend the cycle does, and that
+  is Eric's.
+  Main moved only two commits (`6e27407..22a78b4`, PR #100) touching three files.
+  **`project.pbxproj` auto-merged** to main's `2026101101` at all six sites with no conflict,
+  because this branch had not touched the build number since the previous merge. Verified
+  explicitly rather than assumed: branch held `2026100501`, main holds `2026101101`, and all six
+  merged sites read `2026101101`. That is the correct direction — build numbers are never reused.
+  **`generated/release-2026101101.sh`** arrived as a clean add.
+  **`AGENTS.md`** was the single conflict. Append-only, so both sides are kept verbatim in the
+  order they already stood — this branch's 2026-10-05 and 2026-10-06 entries, then main's
+  2026-10-11 build-bump entry — and only the three marker lines were removed (1677 -> 1674 lines).
+  All three entries confirmed present by grep; zero markers remain.
+  Verified on the merged tree: `git diff --check` clean; 20/20 workflow-shard and
+  native-execution contract tests pass; all 75 declared CI selectors still resolve to a `func` in
+  the UI test source. No Swift file was touched by this merge, so no parse check was needed.
+  WORTH NOTING FOR ROOT, and it is independent corroboration rather than my own reasoning: main's
+  own entry records that `6e27407` CI failed two iPad UI tests, one of them the invoice-composer
+  bundle-editing journey. That is the `submitKeyboard: true` sibling of the test my `e518d95`
+  settle fix was written for, failing on main without my merge in it — so the post-typing sampling
+  defect is not confined to this branch. If PR #27 is abandoned, `settledValue(of:equals:)` is the
+  piece worth carrying to whichever branch survives.
