@@ -571,3 +571,13 @@ The older production revision `c6d4077` does not implement this flag. A rollback
 to that revision must not be assumed to retain provider/worker suppression.
 Any release plan must separately approve its downtime, startup migrations,
 configuration continuity, fresh backup and post-deployment rollback policy.
+
+### Integrated upload and storage changes
+
+This candidate also includes the November 9 upload disk admission, checkpoint
+and rotation safeguards. See `UPLOAD_DISK_ADMISSION.txt`, `UPLOAD_RELEASE_GATES.txt`,
+`RECOVERY_SNAPSHOT_VERIFICATION.txt` and `STORAGE_ROTATION.md`. Maintenance mode
+and the storage rotation gate have separate purposes. Starting maintenance
+does not establish custody of the keys or authorize offline migration.
+The integrated service still needs isolated Linux quota validation with the
+512000000-byte cap and 409600000-byte headroom gate before production release.

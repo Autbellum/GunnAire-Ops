@@ -476,6 +476,9 @@ struct ScheduleView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("OpenCalendarPicker")
+                            if AppAccess.canAccessSidebarItem(.scheduleAndJobs, email: AppIdentity.currentEmail, users: users) {
+                                DailyScheduleReminderControl(visibleCalls: { callsForSignedInUser })
+                            }
                         }
                     }
 
@@ -848,6 +851,13 @@ struct ScheduleView: View {
     }
 
     private func applyPendingScheduleIntentIfNeeded() {
+        if DailyReminderController.shared.consumeToday() {
+            showingCalendarPicker = false
+            jobSearchText = ""
+            navigationPath = NavigationPath()
+            selectedDate = Calendar.current.startOfDay(for: Date())
+            return
+        }
         guard let pendingID = GunnAireAppIntentRouter.consumePendingScheduleCallID(),
               let call = callsForSignedInUser.first(where: { $0.id == pendingID }) else {
             return
