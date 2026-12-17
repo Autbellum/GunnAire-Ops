@@ -37,7 +37,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
 try:
-    from Backend import maintenance
+    from Backend import maintenance, hood_review
     from Backend.bounded_http_server import BoundedBusinessServer
     from Backend import payment_attempts, catalog_publications, customer_publications, billing_publications, billing_estimate_jobs, billing_native, qbo_link_adoption, field_payment_review
     from Backend import customer_accounts, transactional_email
@@ -56,6 +56,7 @@ try:
     from Backend.time_publication_provider import TimeQBOProvider
 except ModuleNotFoundError:
     import maintenance
+    import hood_review
     from bounded_http_server import BoundedBusinessServer
     import payment_attempts  # Direct launch from the Backend directory.
     import field_payment_review
@@ -7737,7 +7738,9 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
                 query = {key: values[0] for key, values in query.items()}
                 google_mail.fields(query, ("companyID", "grantID"), ("folder", "query", "pageToken", "maxResults"))
                 context = service.context(self._application_session_id, query.pop("companyID"), query.pop("grantID"))
-                if route == ["messages"]:
+                if route == ["hood-review"] and not query and not parsed.params:
+                    result = hood_review.reviewer(context)
+                elif route == ["messages"]:
                     result = service.page(context, folder=query.pop("folder", "Inbox"), query=query.pop("query", ""),
                         page_token=query.pop("pageToken", None), maximum=int(query.pop("maxResults", "25")))
                 elif route == ["outbox"]:
@@ -7756,6 +7759,14 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
                     result = (service.recover_send if original["kind"] == "send" else service.recover_action)(context, route[1])
                 else:
                     raise google_mail.failure()
+            elif method == "POST" and route == ["hood-review"] and not parsed.query and not parsed.params:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    raise google_mail.failure()
+                payload = google_connections.strict_json(self.read_limited_body(8192))
+                result = hood_review.submit(service, self._application_session_id, payload,
+                    storage_root=STORAGE_ROOT, slots=DOCUMENT_DOWNLOAD_SLOTS, maximum=MAX_DOCUMENT_BYTES)
             elif method == "POST" and not parsed.query:
                 maximum = google_mail.MAX_MESSAGE_BYTES if route == ["outbox"] else 8192
                 payload = google_connections.strict_json(self.read_limited_body(maximum))

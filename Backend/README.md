@@ -2,6 +2,25 @@
 
 This is a small backend for sharing app users, roles, uploaded field receipts, and field payment records across iPads.
 
+### Hood report review in candidate 2026.12.16.1
+
+Configure one private reviewer mailbox using the server environment variable
+`GUNNAIRE_HOOD_REVIEW_EMAIL`. Use the plain email address without a display name.
+Keep the setting out of the repository. Leaving it unset disables review delivery.
+The submitting admin must have a connected business Gmail account and must
+have uploaded the report through the same workspace account.
+
+In the completed job report, check the reviewer and the original PDF, then
+confirm submission. The app reads the reviewer from `GET /api/google/mail/hood-review`.
+The POST on the same path verifies the mailbox grant, recipient, job, original
+upload operation and file digest before sending the stored unsigned PDF.
+If delivery is uncertain, check Sent and reopen the same saved report to
+reconcile the original operation. Creating a replacement report starts a new
+operation and could send a second copy.
+
+This step only sends the internal report. Billing opens separately for review.
+Verify the workflow with a test mailbox and synthetic job before rollout.
+
 Candidate **2026.09.08.39** adds shared, read-only field-payment review: actual
 invoice numbers, exact linked-payment observations, current staff/assignment and
 original mapping checks, a pinned connection, and explicit collection holds.

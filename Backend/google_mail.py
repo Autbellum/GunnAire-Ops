@@ -467,7 +467,7 @@ class GoogleMail:
         return {**self.outcome(context, identifier), "message": detail}
 
     @maintenance.operational
-    def prepare_send(self, context, identifier, message):
+    def prepare_send(self, context, identifier, message, *, hood_review=None):
         """Explicit office composition, not a bypass for automated business sends."""
         if isinstance(message, dict) and set(message).intersection({"business", "workflow", "consent", "customerID", "invoiceID", "jobID"}):
             raise failure("mail_business_review", 403)
@@ -503,6 +503,10 @@ class GoogleMail:
                 "messageID": message_id(reply["messageID"]), "subject": payload["subject"],
                 "references": [message_id(value) for value in reply["references"]]}
         identifier = google.identifier(identifier)
+        # Only the reviewer route supplies this encrypted server binding. It is
+        # part of the immutable fingerprint and never serialized into the MIME.
+        if hood_review is not None:
+            payload["hoodReview"] = hood_review
         # Validate generated MIME size before reserving storage or dispatch.
         self.raw_message(context.owner, identifier, payload, self.google.now())
         return self.prepare(context, identifier, "send", payload)
@@ -548,13 +552,15 @@ class GoogleMail:
             raise failure("mail_changed", 409)
 
     @maintenance.operational
-    def send(self, context, identifier):
+    def send(self, context, identifier, *, hood_review=None):
         row = self.original(context, identifier)
         if row["kind"] != "send":
             raise failure()
         if row["state"] != "prepared":
             return self.outcome(context, identifier)  # Never claim another dispatch.
         payload = self.google.open("mail-operation", row)
+        if payload.get("hoodReview") != hood_review:
+            raise failure("mail_business_review", 403)
         self.verify_reply(context, payload)
         raw = self.raw_message(context.owner, row["id"], payload, google.timestamp(row["created_at"]))
         if self.claim(context, identifier) is None:

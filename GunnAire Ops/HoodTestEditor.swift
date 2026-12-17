@@ -18,8 +18,13 @@ struct HoodTestEditor: View {
     @State private var rendering = false
     @State private var problem: String?
     @State private var denied = false
+    @State private var conflict = false
+    @State private var newSite = false
+    @State private var confirmReload = false
     @State private var writeTask: Task<Void, Never>?
     @State private var removeID: UUID?
+
+    private var unsaved: Bool { saved != nil && draft != saved }
 
     var body: some View {
         Form {
@@ -27,7 +32,10 @@ struct HoodTestEditor: View {
                 Section {
                     Text(job.customerName).font(.headline)
                     Text(job.siteAddress).foregroundStyle(.secondary)
-                    if state == .completed {
+                    if conflict {
+                        Label("Another window changed this test", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    } else if state == .completed {
                         Label("Unsigned PDF saved in job Files", systemImage: "checkmark.seal.fill")
                             .foregroundStyle(.green)
                     } else if state == .completing {
@@ -40,13 +48,14 @@ struct HoodTestEditor: View {
                 if let problem {
                     Section {
                         Text(problem).foregroundStyle(.orange)
-                        if saved != draft { Button("Retry saving draft") { flush() } }
+                        if unsaved && !conflict { Button("Retry saving draft") { flush() } }
+                        if conflict || unsaved { reloadButton }
                     }
                 }
                 if state == .editing {
-                    details
+                    details.disabled(conflict)
                     ForEach($draft.circuits) { $circuit in
-                        HoodCircuitEditor(circuit: $circuit)
+                        HoodCircuitEditor(circuit: $circuit).disabled(conflict)
                     }
                     Section {
                         Menu {
@@ -61,14 +70,14 @@ struct HoodTestEditor: View {
                                 }
                             }
                         } label: { Label("Remove fan", systemImage: "minus.circle") }
-                    }
+                    }.disabled(conflict)
                     Section("Capture and containment") {
                         Picker("Observed result", selection: $draft.result) {
                             Text("Select").tag("")
                             ForEach(HoodTestDraft.results, id: \.self) { Text($0).tag($0) }
                         }
                         TextField("Test conditions and observations", text: $draft.notes, axis: .vertical).lineLimit(3...10)
-                    }
+                    }.disabled(conflict)
                 }
                 Section {
                     Button { showPreview() } label: {
@@ -79,19 +88,26 @@ struct HoodTestEditor: View {
                     }
                 } footer: {
                     Text("This unsigned GunnAire field report is for review. Filing it stores the PDF with this job. Email and billing are separate.")
-                }
+                }.disabled(conflict)
             } else {
                 ContentUnavailableView("Hood test unavailable", systemImage: "fanblades",
                     description: Text(problem ?? "Checking access to this job…"))
-                Button("Try again") { load() }
+                if newSite {
+                    Button("Start test for current site") { load(new: true) }
+                } else if unsaved {
+                    Button("Check access again") { recheck() }
+                    reloadButton
+                } else {
+                    Button("Try again") { load() }
+                }
             }
         }
         .navigationTitle("Hood Performance")
-        .navigationBarBackButtonHidden(!denied && (rendering || (saved != nil && draft != saved)))
+        .navigationBarBackButtonHidden(!denied && (rendering || unsaved))
         .disabled(rendering)
         .overlay { if rendering { ProgressView("Preparing report…").padding().background(.regularMaterial) } }
         .toolbar {
-            if state == .editing && session != nil && !denied {
+            if state == .editing && session != nil && !denied && !conflict {
                 ToolbarItem(placement: .confirmationAction) { Button("Review") { showPreview() } }
             }
         }
@@ -102,11 +118,21 @@ struct HoodTestEditor: View {
         }
         .onChange(of: access.phase) { _, _ in recheck() }
         .onDisappear { flush() }
+        .confirmationDialog("Replace unsaved entries in this window?", isPresented: $confirmReload, titleVisibility: .visible) {
+            Button("Reload saved test", role: .destructive) { load() }
+        } message: {
+            Text("This window’s unsaved readings will be replaced by the last saved test. The saved test will be kept.")
+        }
         .sheet(item: $preview) { item in
             NavigationStack {
                 HoodPDFPreview(bytes: item.data)
                     .navigationTitle("Unsigned field report")
                     .navigationBarTitleDisplayMode(.inline)
+                    .safeAreaInset(edge: .bottom) {
+                        if state == .completed, access.verifiedRole == .admin, let workflow, let session {
+                            HoodReportDelivery(workflow: workflow, session: session, preview: item)
+                        }
+                    }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Close") { preview = nil } }
                         if state != .completed {
@@ -121,6 +147,12 @@ struct HoodTestEditor: View {
             get: { removeID != nil }, set: { if !$0 { removeID = nil } }
         ), titleVisibility: .visible) {
             Button("Remove fan", role: .destructive) { draft.circuits.removeAll { $0.id == removeID } }
+        }
+    }
+
+    private var reloadButton: some View {
+        Button("Reload saved test…") {
+            if unsaved { confirmReload = true } else { load() }
         }
     }
 
@@ -144,6 +176,8 @@ struct HoodTestEditor: View {
     }
 
     private func load(new: Bool = false) {
+        writeTask?.cancel()
+        newSite = false
         do {
             let flow = try HoodTestWorkflow.live(context: context, actorEmail: actorEmail)
             let opened = try flow.open(jobID: jobID, new: new)
@@ -154,25 +188,43 @@ struct HoodTestEditor: View {
             draft = value
             state = opened.record.state
             denied = false
+            conflict = false
             problem = nil
-        } catch { problem = error.localizedDescription; denied = true }
+        } catch {
+            problem = error.localizedDescription
+            denied = true
+            newSite = error is HoodTestWorkflow.NewSite
+        }
+    }
+
+    private func report(_ error: Error) {
+        problem = error.localizedDescription
+        guard let issue = error as? FieldFormDraftError, [.access, .changed, .contextChanged].contains(issue) else { return }
+        writeTask?.cancel()
+        preview = nil
+        if issue == .changed, let workflow, let session, workflow.mayViewConflict(session) {
+            conflict = true
+            denied = false
+        } else {
+            denied = true
+        }
     }
 
     private func recheck() {
         guard let workflow, let session else { return }
         do {
             try workflow.verify(session)
-            if denied { denied = false; problem = nil; queueWrite() }
+            if denied || conflict { denied = false; conflict = false; problem = nil; queueWrite() }
         } catch {
             preview = nil
             denied = true
-            problem = error.localizedDescription
+            report(error)
         }
     }
 
     private func queueWrite() {
         writeTask?.cancel()
-        guard !denied, state == .editing, draft != saved else { return }
+        guard !denied, !conflict, state == .editing, draft != saved else { return }
         writeTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(550))
             if !Task.isCancelled { flush() }
@@ -182,36 +234,31 @@ struct HoodTestEditor: View {
     private func flush() {
         writeTask?.cancel()
         writeTask = nil
-        guard let workflow, let session, !denied, state == .editing, draft != saved else { return }
+        guard let workflow, let session, !denied, !conflict, state == .editing, draft != saved else { return }
         do {
             try workflow.persist(draft, session: session)
             saved = draft
             problem = nil
-        } catch {
-            problem = error.localizedDescription
-            if let issue = error as? FieldFormDraftError, [.access, .changed, .contextChanged].contains(issue) {
-                denied = true
-            }
-        }
+        } catch { report(error) }
     }
 
     private func showPreview() {
         flush()
-        guard !denied, !rendering, let session, let workflow, saved == draft else { return }
+        guard !denied, !conflict, !rendering, let session, let workflow, saved == draft else { return }
         rendering = true
         Task { @MainActor in
             defer { rendering = false }
             do {
                 let value = try await workflow.preview(session)
-                guard !denied, saved == draft, self.session === session else { return }
+                guard !denied, !conflict, saved == draft, self.session === session else { return }
                 problem = nil
                 preview = value
-            } catch { problem = error.localizedDescription }
+            } catch { report(error) }
         }
     }
 
     private func file(_ item: HoodTestWorkflow.Preview) {
-        guard let workflow, let session, !denied, saved == draft else { return }
+        guard let workflow, let session, !denied, !conflict, saved == draft else { return }
         preview = nil
         defer { state = session.record.state }
         do {
@@ -219,7 +266,7 @@ struct HoodTestEditor: View {
                 Task { @MainActor in await workflow.upload(file) }
             }
             problem = nil
-        } catch { problem = error.localizedDescription }
+        } catch { report(error) }
     }
 }
 

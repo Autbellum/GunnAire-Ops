@@ -73,3 +73,6 @@ __pycache__/
 
 # Output of generated/capture_freeze.sh
 generated/launch_diagnostic.log
+
+# Backend document rotation coordination
+.storage-rotation.lock

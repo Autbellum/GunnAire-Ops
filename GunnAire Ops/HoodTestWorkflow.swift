@@ -29,16 +29,47 @@ import CryptoKit
         return try FieldFormDraftWorkflow.content(template: template, job: job)
     }
 
+    private static func sameSite(_ lhs: FieldFormDraftJob, _ rhs: FieldFormDraftJob) -> Bool {
+        lhs.customerID == rhs.customerID && lhs.customerName == rhs.customerName &&
+            lhs.siteAddress == rhs.siteAddress && lhs.serviceLocationID == rhs.serviceLocationID
+    }
+
+    nonisolated struct NewSite: LocalizedError {
+        var errorDescription: String? {
+            "The customer or site changed. The original readings are kept separately. Start a blank test for the current site."
+        }
+    }
+
+    /// Keep the original job slot accessible if the office corrects a site and
+    /// then restores it. A different customer or site gets a separate journal.
+    private static func alternateID(for site: FieldFormDraftJob) throws -> UUID {
+        let key = try JSONEncoder().encode([Self.slotID.uuidString, site.customerID.uuidString,
+            site.customerName, site.siteAddress, site.serviceLocationID?.uuidString ?? ""])
+        var bytes = Array(SHA256.hash(data: key).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x80
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
     func open(jobID: UUID, new: Bool = false) throws -> FieldFormDraftSession {
         let job = try forms.requireJob(jobID)
-        let slot = FieldFormDraftSlot(scope: forms.scope, jobID: jobID, templateID: Self.slotID)
-        let previous = try store.read(slot)
+        var data = try content(job)
+        var slot = FieldFormDraftSlot(scope: forms.scope, jobID: jobID, templateID: Self.slotID)
+        var previous = try store.read(slot)
+        if let site = previous?.content?.job, !Self.sameSite(site, data.job) {
+            slot = FieldFormDraftSlot(scope: forms.scope, jobID: jobID, templateID: try Self.alternateID(for: data.job))
+            previous = try store.read(slot)
+            guard previous != nil || new else { throw NewSite() }
+        }
+        if let site = previous?.content?.job, !Self.sameSite(site, data.job) {
+            throw FieldFormDraftError.contextChanged
+        }
         let record: FieldFormDraftRecord
         if let previous, !new {
             record = previous
         } else {
             guard previous == nil || previous?.state == .completed else { throw FieldFormDraftError.locked }
-            var data = try content(job)
             var draft = HoodTestDraft()
             draft.technician = job.assignedTechnician?.name ?? ""
             data.answers[Self.draftID] = try Self.encode(draft)
@@ -55,14 +86,22 @@ import CryptoKit
     @discardableResult
     func verify(_ session: FieldFormDraftSession, in context: ModelContext? = nil) throws -> ServiceCall {
         try session.verify()
-        let record = session.record
-        guard record.slot.scope == forms.scope, record.slot.templateID == Self.slotID,
-              let original = record.content else { throw FieldFormDraftError.access }
+        return try requireSite(session.record, in: context)
+    }
+
+    /// A stale window may show its own unsaved values only while the actor still
+    /// has access to that exact site. This never authorizes writing or filing.
+    func mayViewConflict(_ session: FieldFormDraftSession) -> Bool {
+        (try? requireSite(session.record, in: nil)) != nil
+    }
+
+    private func requireSite(_ record: FieldFormDraftRecord, in context: ModelContext?) throws -> ServiceCall {
+        guard record.slot.scope == forms.scope, let original = record.content else { throw FieldFormDraftError.access }
+        let id = record.slot.templateID
+        guard try id == Self.slotID || id == Self.alternateID(for: original.job) else { throw FieldFormDraftError.access }
         let job = try forms.requireJob(record.slot.jobID, in: context)
         let current = try content(job)
-        guard current.job.customerID == original.job.customerID, current.job.siteAddress == original.job.siteAddress,
-              current.job.serviceLocationID == original.job.serviceLocationID,
-              current.job.customerName == original.job.customerName else { throw FieldFormDraftError.contextChanged }
+        guard Self.sameSite(current.job, original.job) else { throw FieldFormDraftError.contextChanged }
         return job
     }
 

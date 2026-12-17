@@ -4,8 +4,59 @@ import UniformTypeIdentifiers
 import PDFKit
 import CryptoKit
 
+// Keep edited values out of the autosaved draft until the user confirms.
+// Resolve by stable ID and check the original values again after the dialog.
+private enum HoodEntryChange {
+    case reading(HoodMeasurement, HoodMeasurement)
+    case remove([HoodMeasurement])
+    case adjustment(HoodControl, HoodControl.Mode)
+
+    var warning: String? {
+        switch self {
+        case let .reading(before, after):
+            if before.method != after.method {
+                guard before.size != nil || before.velocities.contains(where: { !$0.isEmpty }) ||
+                        (before.method == .psp && !before.length.isEmpty) else { return nil }
+                return "Switch to \(after.method.label) and reset this measurement?"
+            }
+            if before.average != after.average {
+                guard before.velocities.contains(where: { !$0.isEmpty }) else { return nil }
+                return "Change the averaging method and clear the FPM entries for this measurement?"
+            }
+            let removed = before.velocities.dropFirst(after.velocities.count)
+            return removed.contains(where: { !$0.isEmpty }) ? "Reduce the number of points and discard the extra readings?" : nil
+        case let .remove(rows):
+            return rows.count == 1 ? "Remove this measurement and its readings?" : "Remove these measurements and their readings?"
+        case let .adjustment(before, _):
+            return before == HoodControl(mode: before.mode) ? nil : "Change the adjustment mode and clear the entered settings and source?"
+        }
+    }
+
+    func apply(to circuit: inout HoodCircuit) {
+        switch self {
+        case let .reading(before, after):
+            guard let index = circuit.rows.firstIndex(of: before) else { return }
+            circuit.rows[index] = after
+        case let .remove(rows):
+            guard rows.allSatisfy({ circuit.rows.contains($0) }) else { return }
+            let ids = Set(rows.map(\.id))
+            circuit.rows.removeAll { ids.contains($0.id) }
+        case let .adjustment(before, mode):
+            guard circuit.control == before else { return }
+            circuit.control = HoodControl(mode: mode)
+        }
+    }
+}
+
 struct HoodCircuitEditor: View {
     @Binding var circuit: HoodCircuit
+    @State private var pending: HoodEntryChange?
+
+    private func request(_ change: HoodEntryChange) {
+        guard pending == nil else { return }
+        if change.warning == nil { change.apply(to: &circuit) }
+        else { pending = change }
+    }
 
     var body: some View {
         Section {
@@ -20,9 +71,12 @@ struct HoodCircuitEditor: View {
             }
             HoodDrawingPicker(circuit: $circuit)
             ForEach($circuit.rows) { $row in
-                HoodReadingEditor(row: $row, methods: circuit.stream.methods, instrument: circuit.instrument)
+                HoodReadingEditor(row: $row, methods: circuit.stream.methods, instrument: circuit.instrument, request: request)
             }
-            .onDelete { circuit.rows.remove(atOffsets: $0) }
+            .onDelete { offsets in
+                let selected = circuit.rows.indices.filter { offsets.contains($0) }.map { circuit.rows[$0] }
+                if !selected.isEmpty { request(.remove(selected)) }
+            }
             Button {
                 let method = circuit.rows.last?.method ?? (circuit.stream == .exhaust ? .baffle : .supply)
                 var row = HoodMeasurement(method: method)
@@ -40,7 +94,7 @@ struct HoodCircuitEditor: View {
                 Label("Complete each reading to total this fan.", systemImage: "gauge.with.dots.needle.0percent")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            HoodControlEditor(control: $circuit.control)
+            HoodControlEditor(control: $circuit.control, request: request)
             if circuit.control.mode != .none {
                 if let estimate = try? circuit.report().adjustment {
                     Text(estimate).font(.callout).foregroundStyle(.secondary)
@@ -52,6 +106,15 @@ struct HoodCircuitEditor: View {
             Text(circuit.stream.label)
         } footer: {
             Text("Measure each air path once. Use either the supply filters or the discharge plenum for the same fan.")
+        }
+        .confirmationDialog(pending?.warning ?? "", isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }
+        ), titleVisibility: .visible, presenting: pending) { change in
+            Button("Discard and continue", role: .destructive) {
+                change.apply(to: &circuit)
+                pending = nil
+            }
+            Button("Cancel", role: .cancel) { pending = nil }
         }
     }
 
@@ -65,16 +128,19 @@ private struct HoodReadingEditor: View {
     @Binding var row: HoodMeasurement
     let methods: [HoodFilter]
     let instrument: HoodInstrument?
+    let request: (HoodEntryChange) -> Void
     @State private var expanded = true
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
             Picker("Method", selection: Binding(get: { row.method }, set: { method in
                 guard row.method != method else { return }
-                row.method = method
-                row.size = nil
-                row.average = false
-                row.velocities = Array(repeating: "", count: row.count)
+                var next = row
+                next.method = method
+                next.size = nil
+                next.average = false
+                next.velocities = Array(repeating: "", count: next.count)
+                request(.reading(row, next))
             })) {
                 ForEach(methods, id: \.self) { Text($0.label).tag($0) }
             }
@@ -85,9 +151,12 @@ private struct HoodReadingEditor: View {
                 }
                 Stepper("2″ blanks • \(row.blanks)", value: $row.blanks, in: 0...100)
                 Stepper("Reading points • \(row.points)", value: Binding(get: { row.points }, set: { value in
-                    row.points = value
-                    row.velocities = Array(row.velocities.prefix(value)) +
+                    guard value != row.points else { return }
+                    var next = row
+                    next.points = value
+                    next.velocities = Array(row.velocities.prefix(value)) +
                         Array(repeating: "", count: max(0, value - row.velocities.count))
+                    request(.reading(row, next))
                 }), in: 1...16)
             } else {
                 Picker("Filter size", selection: $row.size) {
@@ -96,8 +165,11 @@ private struct HoodReadingEditor: View {
                 }
                 if row.method.allowsAverage {
                     Toggle("Use verified field average", isOn: Binding(get: { row.average }, set: { value in
-                        row.average = value
-                        row.velocities = Array(repeating: "", count: row.count)
+                        guard row.average != value else { return }
+                        var next = row
+                        next.average = value
+                        next.velocities = Array(repeating: "", count: next.count)
+                        request(.reading(row, next))
                     }))
                 }
             }
@@ -124,9 +196,10 @@ private struct HoodReadingEditor: View {
 
 private struct HoodControlEditor: View {
     @Binding var control: HoodControl
+    let request: (HoodEntryChange) -> Void
     var body: some View {
         Picker("Manual adjustment", selection: Binding(get: { control.mode }, set: { value in
-            if value != control.mode { control = HoodControl(mode: value) }
+            if value != control.mode { request(.adjustment(control, value)) }
         })) {
             ForEach(HoodControl.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
