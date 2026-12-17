@@ -337,6 +337,38 @@ struct GmailServerActionStore {
         guard result.id == id, result.kind == "send" else { throw GmailServerMailError.invalid }
         try result.message.validate(); return result.message
     }
+    private struct HoodRecipient: Decodable { let recipient: String }
+
+    static func isInternalReviewer(_ reviewer: String, customerEmail: String?) -> Bool {
+        guard (try? GmailAddressList.parse(reviewer)) == [reviewer] else { return false }
+        guard let customerEmail, !customerEmail.trimmingCharacters(in: .whitespaces).isEmpty else { return true }
+        guard let addresses = try? GmailAddressList.parse(customerEmail) else { return false }
+        return !addresses.contains { $0.caseInsensitiveCompare(reviewer) == .orderedSame }
+    }
+
+    func hoodReviewer(operation: WorkspaceProviderOperation) async throws -> String {
+        guard operation.serverMail === self else { throw GmailServerMailError.access }
+        let info = try await request(HoodRecipient.self, resource: "hood-review",
+                                     operation: operation, maximum: 8192)
+        guard try GmailAddressList.parse(info.recipient) == [info.recipient] else {
+            throw GmailServerMailError.invalid
+        }
+        return info.recipient
+    }
+
+    func submitHoodReport(jobID: UUID, uploadID: UUID, sha256: String, recipient: String,
+                          operation: WorkspaceProviderOperation) async throws -> GmailServerOperation {
+        guard operation.serverMail === self, sha256.count == 64, sha256.allSatisfy(\.isHexDigit),
+              try GmailAddressList.parse(recipient) == [recipient] else { throw GmailServerMailError.invalid }
+        let result = try await request(GmailServerOperation.self, resource: "hood-review",
+            operation: operation, body: [
+                "operationID": uploadID.uuidString.lowercased(), "jobID": jobID.uuidString.lowercased(),
+                "sha256": sha256, "recipient": recipient
+            ], maximum: 65536)
+        try result.validate(id: uploadID, kind: "send")
+        return result
+    }
+
     func send(id: UUID, message: GmailServerMessage, operation: WorkspaceProviderOperation) async throws -> GmailServerOperation {
         try message.validate()
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(message))

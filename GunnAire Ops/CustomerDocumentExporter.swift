@@ -226,6 +226,7 @@ enum CustomerDocumentExporter {
         serviceCallActivities: [ServiceCallActivity] = [], requireWorkPerformedLog: Bool = true
     ) -> [String] {
         let sourceAttachments = attachments.filter {
+            !$0.isUnsignedHoodReport &&
             ![ServiceDocumentAttachmentKind.estimateSupport, .invoiceSupport, .serviceReport].contains($0.kind)
         }.sorted { $0.id.uuidString < $1.id.uuidString }
         let orderedPayments = payments.sorted {
@@ -1688,7 +1689,7 @@ enum CustomerDocumentExporter {
 
     nonisolated static func photoEvidenceAttachments(for attachments: [ServiceDocumentAttachment]) -> [ServiceDocumentAttachment] {
         attachments
-            .filter { $0.kind != .serviceReport }
+            .filter { $0.kind != .serviceReport && !$0.isUnsignedHoodReport }
             .filter { $0.kind != .customerProfilePhoto }
             .filter { $0.kind.isPhoto || $0.isImage }
             .sorted { lhs, rhs in
@@ -1761,6 +1762,7 @@ enum CustomerDocumentExporter {
     }
 
     nonisolated private static func canIncludeInOnsiteReportEvidence(_ attachment: ServiceDocumentAttachment) -> Bool {
+        guard !attachment.isUnsignedHoodReport else { return false }
         switch attachment.kind {
         case .beforePhoto, .afterPhoto, .diagnosticPhoto, .equipmentDataPlatePhoto, .customerDocument, .other:
             return true
@@ -1819,7 +1821,7 @@ enum CustomerDocumentExporter {
         equipmentProfiles: [CustomerEquipment] = []
     ) -> [(label: String, detail: String)] {
         attachments
-            .filter { $0.kind != .serviceReport }
+            .filter { $0.kind != .serviceReport && !$0.isUnsignedHoodReport }
             .sorted { lhs, rhs in
                 if lhs.kind.label == rhs.kind.label {
                     return lhs.createdAt < rhs.createdAt

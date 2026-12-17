@@ -140,7 +140,7 @@ class StaffPushNotificationTests(unittest.TestCase):
             root = Path(directory)
             with self.configured_backend(root):
                 now = datetime.now(timezone.utc)
-                backend.APNS_AUTH_TOKEN_CACHE.update(
+                backend.APNS_AUTH_TOKEN_CACHE.setdefault("production", {}).update(
                     {
                         "configuration_fingerprint": backend.apns_configuration_fingerprint(),
                         "issued_at": int(now.timestamp()),
@@ -194,7 +194,8 @@ class StaffPushNotificationTests(unittest.TestCase):
                         environment="production", payload=payload, collapse_id="same-alert")
                 self.assertEqual(result, (HTTPStatus.OK, None, None))
                 self.assertEqual(client.post.call_count, 2)
-                self.assertEqual(signer.call_args_list, [mock.call(force_refresh=False), mock.call(force_refresh=True)])
+                self.assertEqual(signer.call_args_list, [mock.call(environment="production", force_refresh=False),
+                                                          mock.call(environment="production", force_refresh=True)])
                 first, second = client.post.call_args_list
                 self.assertEqual(first.args, second.args)
                 self.assertEqual(first.kwargs["json"], second.kwargs["json"])
@@ -352,6 +353,16 @@ class StaffPushNotificationTests(unittest.TestCase):
                         captured.append(kwargs)
                         return HTTPStatus.OK, None, str(uuid.uuid4())
 
+                    # Storage-key failure must not consume an attempt or deactivate a device.
+                    with backend.db() as connection:
+                        before_delivery = tuple(connection.execute("SELECT * FROM push_deliveries").fetchone())
+                        before_device = tuple(connection.execute("SELECT * FROM push_devices").fetchone())
+                    with mock.patch.object(backend, "decrypt_push_device_token", return_value=None):
+                        self.assertEqual(backend.deliver_pending_pushes(sender=successful_sender), 0)
+                    self.assertEqual(captured, [])
+                    with backend.db() as connection:
+                        self.assertEqual(tuple(connection.execute("SELECT * FROM push_deliveries").fetchone()), before_delivery)
+                        self.assertEqual(tuple(connection.execute("SELECT * FROM push_devices").fetchone()), before_device)
                     self.assertEqual(backend.deliver_pending_pushes(sender=successful_sender), 1)
                     self.assertEqual(captured[0]["device_token"], device_token)
                     payload = captured[0]["payload"]

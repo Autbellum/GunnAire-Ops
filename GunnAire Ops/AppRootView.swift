@@ -147,6 +147,7 @@ struct AppRootView: View {
         }
         .onChange(of: hasAuthenticatedUser) { _, isAuthenticated in
             if !isAuthenticated {
+                DailyReminderController.shared.disable()
                 StaffReplicaReceiveController.shared.stopRecovery()
                 CompanyWorkspaceAccessController.shared.invalidate()
                 BusinessLoginSelection.clear()

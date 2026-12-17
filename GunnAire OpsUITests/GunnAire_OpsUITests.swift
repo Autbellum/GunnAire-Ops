@@ -9085,8 +9085,17 @@ final class GunnAire_OpsUITests: XCTestCase {
         // entry so the exact-value assertions still detect selection failures.
         app.typeKey(XCUIKeyboardKey.shift.rawValue, modifierFlags: [])
         savedQuantity.tap()
+        // Changing from the software keyboard to hardware input can move the
+        // sheet. Confirm focus and an unobstructed action before Command-A.
+        let hardwareReady = waitForHittable(done)
+        if !hardwareReady { retainNavigationFailure(app, name: "Inventory keyboard transition did not settle") }
+        XCTAssertTrue(hardwareReady, "The inventory editor must be active before hardware selection.")
+        let hardwareEntryStart = Date()
         savedQuantity.typeKey("a", modifierFlags: .command)
         for key in "6.5" { savedQuantity.typeKey(String(key), modifierFlags: []) }
+        if Date().timeIntervalSince(hardwareEntryStart) > 30 {
+            retainNavigationFailure(app, name: "Hardware inventory selection or entry did not settle")
+        }
         if savedQuantity.value as? String != "6.5" {
             retainNavigationFailure(app, name: "Hardware quantity draft did not retain the full decimal")
         }
@@ -9218,7 +9227,13 @@ final class GunnAire_OpsUITests: XCTestCase {
         requireContextualControl("Inventory action after returning to portrait")
         done.tap(); requireEditingEnded()
         XCTAssertEqual(quantity.value as? String, "6.5")
-        XCTAssertTrue(waitForHittable(app.buttons["Cancel"])); app.buttons["Cancel"].tap()
+        // On the hosted iPad the first post-rotation hit test took
+        // more than ten seconds while checking the keyboard and Cancel.
+        let cancelCatalog = app.buttons["Cancel"]
+        let cancelReady = waitForHittable(cancelCatalog, timeout: 20)
+        if !cancelReady { retainNavigationFailure(app, name: "Catalog Cancel unavailable after keyboard dismissal") }
+        XCTAssertTrue(cancelReady, "Cancel must remain tappable after returning to portrait.")
+        cancelCatalog.tap()
         XCTAssertTrue(app.navigationBars["QuickBooks Management"].waitForExistence(timeout: 10))
         XCTAssertTrue(waitForHittable(addItem)); addItem.tap()
         XCTAssertTrue(navigation.waitForExistence(timeout: 3))

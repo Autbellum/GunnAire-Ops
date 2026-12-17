@@ -2878,6 +2878,15 @@ GunnAire
                     if selectedWorkspace == .work {
                     GroupBox("Field Forms") {
                         VStack(alignment: .leading, spacing: 10) {
+                            if canUpdateCurrentJob && call.status != .cancelled {
+                                NavigationLink {
+                                    HoodTestEditor(jobID: call.id, actorEmail: currentActivityActor)
+                                } label: {
+                                    Label("Hood Performance Test", systemImage: "fanblades")
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("OpenHoodPerformanceTest")
+                            }
                             if fieldFormCloseoutReadiness.totalCount > 0 {
                                 Label(
                                     fieldFormCloseoutReadiness.statusLabel,
@@ -4418,6 +4427,8 @@ struct AddServiceCallView: View {
     @State private var savedCall: ServiceCall?
     @State private var showingSaveAcknowledgement = false
     @State private var calendarSaveMessage = ""
+    @State private var confirmationPreference: String?
+    @State private var confirmationStatus: String?
     @State private var dispatchUrgency: ServiceRequestUrgency = .normal
     @State private var eventTitle = ""
     @State private var customer: Customer?
@@ -4501,6 +4512,68 @@ struct AddServiceCallView: View {
             return true
         case .meeting, .reminder, .siteVisit, .other:
             return false
+        }
+    }
+
+    private var confirmationKey: String? {
+        guard !GunnAireCloudKit.usesTestDatabase,
+              let scope = try? GmailDraftScope.capture(auth: googleAuth, context: modelContext) else { return nil }
+        return "NewBookingConfirmation.v1." + scope.storageKey
+    }
+
+    private var confirmationPreview: BookingConfirmation? {
+        guard !creatingNewCustomer, !showsCustomerResults else { return nil }
+        return BookingConfirmation(customer: customer, type: callType, scheduled: scheduledTime,
+                                   arrivalStart: usesArrivalWindow ? arrivalWindowStart : nil,
+                                   arrivalEnd: usesArrivalWindow ? arrivalWindowEnd : nil)
+    }
+
+    private var selectedConfirmation: BookingConfirmation? {
+        guard let key = confirmationKey, confirmationPreference == key else { return nil }
+        return confirmationPreview
+    }
+
+    @ViewBuilder private var confirmationOptions: some View {
+        if customer != nil, requiresCustomer || callType == .siteVisit {
+            Section("Appointment confirmation") {
+                if let key = confirmationKey, let preview = confirmationPreview {
+                    Toggle("Automatically email on Add", isOn: Binding(
+                        get: { confirmationPreference == key },
+                        set: { enabled in
+                            confirmationPreference = enabled ? key : nil
+                            UserDefaults.standard.set(enabled, forKey: key)
+                        }))
+                        .accessibilityIdentifier("NewBookingEmailConfirmation")
+                    Text("This choice applies to future eligible bookings for your account on this device.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if confirmationPreference == key {
+                        LabeledContent("To", value: preview.recipient)
+                        Text(preview.message).font(.subheadline)
+                        Text("Sends once after Google Calendar confirms the appointment. If sync fails, review the job before sending manually.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Email requires a connected business Gmail account, a selected customer with a valid email and transactional email enabled, and a future appointment.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var confirmationProgress: some View {
+        if savedCall != nil, let confirmationStatus {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("Appointment saved", systemImage: "calendar.badge.checkmark").font(.headline)
+                    Text(calendarSaveMessage).font(.subheadline)
+                    Text(confirmationStatus).accessibilityIdentifier("NewBookingConfirmationStatus")
+                    Button("View Schedule") { finishSavedCall() }.buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .frame(maxHeight: 300)
+            .background(.regularMaterial)
         }
     }
 
@@ -4735,6 +4808,7 @@ struct AddServiceCallView: View {
                         .disabled(!canSaveNewCustomer)
                     }
                 }
+                confirmationOptions
                 CustomerOperationalAlertInlineSummary(
                     alerts: selectedOperationalAlerts,
                     accessibilityIdentifier: "NewServiceCallOperationalAlerts"
@@ -4943,17 +5017,18 @@ struct AddServiceCallView: View {
                 Toggle("Open Documentation After Save", isOn: $openDocumentationAfterSave)
             }
             .disabled(!canManageDispatch || savedCall != nil)
+            .safeAreaInset(edge: .top) { confirmationProgress }
             .scrollContentBackground(.hidden)
             .background(Color.primaryBlack)
             .navigationTitle("New Service Call")
             .foregroundColor(Color.brandGold) // Title and labels in gold using Color
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(savedCall == nil ? "Cancel" : "Close") { dismiss() }
                         .tint(Color.brandGold)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
+                    Button(selectedConfirmation == nil ? "Add" : "Add & Email") {
                         addCall()
                     }.disabled(!canSaveCall || savedCall != nil)
                     .tint(Color.brandGold)
@@ -4983,6 +5058,9 @@ struct AddServiceCallView: View {
             duration = TimeInterval(defaultJobDurationMinutes * 60)
             loadAccessibleCalendarsIfNeeded()
         }
+        .onChange(of: confirmationKey, initial: true) { _, key in
+            confirmationPreference = key.flatMap { UserDefaults.standard.bool(forKey: $0) ? $0 : nil }
+        }
         .onChange(of: canManageDispatch) { _, isAllowed in
             if !isAllowed { dismiss() }
         }
@@ -5010,6 +5088,8 @@ struct AddServiceCallView: View {
     }
     
     private func addCall() {
+        guard savedCall == nil else { return }
+        let confirmation = selectedConfirmation
         guard AppAccess.canPerformScheduleMutation(
             .createServiceCall,
             email: AppIdentity.currentEmail,
@@ -5089,8 +5169,12 @@ struct AddServiceCallView: View {
         }
         savedCall = call
         calendarSaveMessage = "Saved on this device. Google Calendar publication is pending until the event and its 30-minute reminder are verified. View Schedule for the current status and Sync Google if it needs attention."
-        showingSaveAcknowledgement = true
-        publishToGoogleCalendar(call)
+        if confirmation != nil {
+            confirmationStatus = "Waiting for Calendar before emailing the customer."
+        } else {
+            showingSaveAcknowledgement = true
+        }
+        publishToGoogleCalendar(call, confirmation: confirmation)
     }
 
     private func applyEquipmentNameplateDraft(_ draft: EquipmentNameplateDraft) {
@@ -5175,8 +5259,14 @@ struct AddServiceCallView: View {
         return placeholder
     }
 
-    private func publishToGoogleCalendar(_ call: ServiceCall) {
+    private func publishToGoogleCalendar(_ call: ServiceCall, confirmation: BookingConfirmation?) {
         let signedInEmail = AppIdentity.currentEmail
+        let jobID = call.id
+        let container = modelContext.container
+        let auth = googleAuth
+        // Capture the original business and Google session before Calendar can
+        // suspend. Closing the sheet must not cancel a requested confirmation.
+        let operation = confirmation == nil ? nil : (try? auth.captureProviderOperation())
         GoogleCalendarScheduleSync.exportImmediately(
             call: call,
             auth: googleAuth,
@@ -5184,7 +5274,19 @@ struct AddServiceCallView: View {
             signedInEmail: signedInEmail,
             isAdminUser: isAdminUser
         ) { result in
-            guard savedCall?.id == call.id else { return }
+            if let confirmation {
+                if case .success = result, let operation {
+                    confirmationStatus = "Checking the saved appointment and sending the confirmation…"
+                    Task { @MainActor in
+                        let status = await confirmation.send(jobID: jobID, container: container,
+                                                             auth: auth, provider: operation)
+                        if savedCall != nil { confirmationStatus = status }
+                    }
+                } else {
+                    confirmationStatus = "Confirmation not sent. Check Calendar and Gmail, then send from the saved job."
+                }
+            }
+            guard savedCall != nil else { return }
             switch result {
             case .success(let message):
                 calendarSaveMessage = message

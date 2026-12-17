@@ -37,15 +37,15 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
 try:
-    from Backend import maintenance
+    from Backend import maintenance, hood_review
     from Backend.bounded_http_server import BoundedBusinessServer
     from Backend import payment_attempts, catalog_publications, customer_publications, billing_publications, billing_estimate_jobs, billing_native, qbo_link_adoption, field_payment_review
     from Backend import customer_accounts, transactional_email
     from Backend.customer_account_portal import PORTAL_HTML as CUSTOMER_ACCOUNT_PORTAL_HTML
     from Backend.billing_provider import BillingQBOProvider
     from Backend import google_connections, google_mail, qbo_change_capture, qbo_document_uploads, billing_pdf_archive_ledger, billing_pdf_archive_routes, billing_pdf_artifacts
-    from Backend import document_storage
-    from Backend import backup_backend
+    from Backend import document_storage, document_upload_storage, document_upload_encoding, document_allocation
+    from Backend import backup_backend, storage_keyring, rotation_gate, storage_keyring_file
     from Backend import staff_owner_field_edits
     from Backend import staff_workspace_field_updates
     from Backend import staff_invoice_lines
@@ -56,6 +56,7 @@ try:
     from Backend.time_publication_provider import TimeQBOProvider
 except ModuleNotFoundError:
     import maintenance
+    import hood_review
     from bounded_http_server import BoundedBusinessServer
     import payment_attempts  # Direct launch from the Backend directory.
     import field_payment_review
@@ -71,7 +72,13 @@ except ModuleNotFoundError:
     from billing_provider import BillingQBOProvider
     import google_connections
     import document_storage
+    import document_upload_storage
+    import document_upload_encoding
+    import document_allocation
     import backup_backend
+    import storage_keyring
+    import rotation_gate
+    import storage_keyring_file
     import staff_owner_field_edits
     import staff_workspace_field_updates
     import staff_invoice_lines
@@ -99,7 +106,7 @@ except ModuleNotFoundError:
 
 
 HOST = os.environ.get("GUNNAIRE_BACKEND_HOST", "0.0.0.0")
-SERVICE_VERSION = "2026.11.02.1"
+SERVICE_VERSION = "2026.12.16.1"
 # Managed hosts such as Render supply PORT. Keep the GunnAire setting first so
 # local/LAN deployments remain deterministic.
 PORT = int(os.environ.get("GUNNAIRE_BACKEND_PORT", os.environ.get("PORT", "8787")))
@@ -112,6 +119,7 @@ GOOGLE_WEB_CLIENT_ID = os.environ.get("GUNNAIRE_GOOGLE_WEB_CLIENT_ID", "").strip
 GOOGLE_WEB_CLIENT_SECRET = os.environ.get("GUNNAIRE_GOOGLE_WEB_CLIENT_SECRET", "").strip()
 GOOGLE_WEB_REDIRECT_URI = os.environ.get("GUNNAIRE_GOOGLE_WEB_REDIRECT_URI", "").strip()
 GOOGLE_TOKEN_ENCRYPTION_KEY = os.environ.get("GUNNAIRE_GOOGLE_TOKEN_ENCRYPTION_KEY", "").strip()
+GOOGLE_STORAGE_KEYRING = os.environ.get("GUNNAIRE_GOOGLE_STORAGE_KEYRING", "").strip()
 APPLE_CLIENT_ID = os.environ.get("GUNNAIRE_APPLE_CLIENT_ID", "com.gunnaire.businesssuite").strip()
 APPLE_ISSUER = "https://appleid.apple.com"
 APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys"
@@ -128,17 +136,18 @@ APPLE_ACCOUNT_EVENT_TYPES = {
     "account-deleted",
 }
 PUSH_TOKEN_ENCRYPTION_KEY = os.environ.get("GUNNAIRE_PUSH_TOKEN_ENCRYPTION_KEY", "").strip()
+PUSH_STORAGE_KEYRING = os.environ.get("GUNNAIRE_PUSH_STORAGE_KEYRING", "").strip()
 APNS_TEAM_ID = os.environ.get("GUNNAIRE_APNS_TEAM_ID", "").strip()
 APNS_KEY_ID = os.environ.get("GUNNAIRE_APNS_KEY_ID", "").strip()
 APNS_PRIVATE_KEY_BASE64 = os.environ.get("GUNNAIRE_APNS_PRIVATE_KEY_BASE64", "").strip()
+APNS_PRODUCTION_KEY_ID = os.environ.get("GUNNAIRE_APNS_PRODUCTION_KEY_ID", "").strip()
+APNS_PRODUCTION_PRIVATE_KEY_BASE64 = os.environ.get("GUNNAIRE_APNS_PRODUCTION_PRIVATE_KEY_BASE64", "").strip()
+APNS_SANDBOX_KEY_ID = os.environ.get("GUNNAIRE_APNS_SANDBOX_KEY_ID", "").strip()
+APNS_SANDBOX_PRIVATE_KEY_BASE64 = os.environ.get("GUNNAIRE_APNS_SANDBOX_PRIVATE_KEY_BASE64", "").strip()
 APNS_TOPIC = os.environ.get("GUNNAIRE_APNS_TOPIC", "com.gunnaire.businesssuite").strip()
 APNS_DELIVERY_BATCH_SIZE = min(max(int(os.environ.get("GUNNAIRE_APNS_DELIVERY_BATCH_SIZE", "50")), 1), 200)
 APNS_WORKER_INTERVAL_SECONDS = min(max(int(os.environ.get("GUNNAIRE_APNS_WORKER_INTERVAL_SECONDS", "15")), 5), 300)
-APNS_AUTH_TOKEN_CACHE: dict[str, object] = {
-    "configuration_fingerprint": "",
-    "issued_at": 0,
-    "token": "",
-}
+APNS_AUTH_TOKEN_CACHE: dict[str, dict[str, object]] = {}
 APNS_AUTH_TOKEN_LOCK = threading.Lock()
 APNS_AUTH_TOKEN_REFRESH_AGE_SECONDS = 50 * 60
 APNS_PROVIDER_TOKEN_REFRESH_REASONS = {
@@ -208,6 +217,7 @@ QBO_ENVIRONMENT = os.environ.get("GUNNAIRE_QBO_ENVIRONMENT", "sandbox").strip().
 # rotating QBO refresh token. This deliberately fails closed instead of
 # downgrading production credentials to plaintext SQLite storage.
 QBO_TOKEN_ENCRYPTION_KEY = os.environ.get("GUNNAIRE_QBO_TOKEN_ENCRYPTION_KEY", "").strip()
+QBO_STORAGE_KEYRING = os.environ.get("GUNNAIRE_QBO_STORAGE_KEYRING", "").strip()
 QBO_WEBHOOK_VERIFIER_TOKEN = os.environ.get("GUNNAIRE_QBO_WEBHOOK_VERIFIER_TOKEN", "").strip()
 QBO_WEBHOOK_MAX_BYTES = min(max(int(os.environ.get("GUNNAIRE_QBO_WEBHOOK_MAX_BYTES", str(1024 * 1024))), 1024), 5 * 1024 * 1024)
 CUSTOMER_PORTAL_RESPONSE_MAX_BYTES = min(
@@ -403,8 +413,10 @@ EMAIL_FROM_ADDRESS = os.environ.get("GUNNAIRE_EMAIL_FROM_ADDRESS", "").strip()
 CUSTOMER_FINANCING_MIN_AMOUNT = os.environ.get("GUNNAIRE_CUSTOMER_FINANCING_MIN_AMOUNT", "").strip()
 CUSTOMER_FINANCING_MAX_AMOUNT = os.environ.get("GUNNAIRE_CUSTOMER_FINANCING_MAX_AMOUNT", "").strip()
 MAX_DOCUMENT_BYTES = min(max(int(os.environ.get("GUNNAIRE_MAX_DOCUMENT_BYTES", str(12 * 1024 * 1024))), 1024), 25 * 1024 * 1024)
-# Decoding uploads retains JSON, base64 and decoded bytes simultaneously.
+# Bound large verified buffers through response completion.
 DOCUMENT_UPLOAD_SLOTS = threading.BoundedSemaphore(1)
+DOCUMENT_UPLOAD_ALLOCATOR = document_allocation.AllocationLane("document-upload")
+WORKSPACE_SOURCE_SLOTS = threading.BoundedSemaphore(1)
 DOCUMENT_DOWNLOAD_SLOTS = threading.BoundedSemaphore(1)
 ALLOWED_CORS_ORIGINS = {
     origin.strip().rstrip("/")
@@ -875,13 +887,22 @@ def qbo_is_configured() -> bool:
 
 def qbo_token_store() -> object | None:
     """Return the configured encryptor without ever logging its key or plaintext."""
-    if not QBO_TOKEN_ENCRYPTION_KEY:
+    if not QBO_TOKEN_ENCRYPTION_KEY and not QBO_STORAGE_KEYRING:
         return None
     try:
-        from cryptography.fernet import Fernet
-        return Fernet(QBO_TOKEN_ENCRYPTION_KEY.encode("utf-8"))
+        return storage_keyring.StorageKeyring("qbo", QBO_TOKEN_ENCRYPTION_KEY, QBO_STORAGE_KEYRING)
     except (ImportError, ValueError):
         return None
+
+
+def qbo_ciphertext_revision(ciphertext: str) -> str:
+    store = qbo_token_store()
+    if store is None:
+        raise ValueError("Storage revision unavailable")
+    try:
+        return store.revision_text(ciphertext)
+    except Exception:
+        raise ValueError("Storage revision unavailable") from None
 
 
 def qbo_token_storage_is_configured() -> bool:
@@ -892,7 +913,7 @@ def encrypt_qbo_refresh_token(token: str) -> str:
     encryptor = qbo_token_store()
     if encryptor is None:
         raise RuntimeError("QuickBooks token encryption is not configured")
-    return encryptor.encrypt(token.encode("utf-8")).decode("utf-8")
+    return encryptor.encrypt_text(token)
 
 
 def decrypt_qbo_refresh_token(ciphertext: str) -> str | None:
@@ -900,18 +921,17 @@ def decrypt_qbo_refresh_token(ciphertext: str) -> str | None:
     if encryptor is None:
         return None
     try:
-        return encryptor.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
+        return encryptor.decrypt_text(ciphertext)
     except Exception:
         return None
 
 
 def push_token_store() -> object | None:
     """Return the dedicated APNs-device-token encryptor without exposing its key."""
-    if not PUSH_TOKEN_ENCRYPTION_KEY:
+    if not PUSH_TOKEN_ENCRYPTION_KEY and not PUSH_STORAGE_KEYRING:
         return None
     try:
-        from cryptography.fernet import Fernet
-        return Fernet(PUSH_TOKEN_ENCRYPTION_KEY.encode("utf-8"))
+        return storage_keyring.StorageKeyring("push", PUSH_TOKEN_ENCRYPTION_KEY, PUSH_STORAGE_KEYRING)
     except (ImportError, ValueError):
         return None
 
@@ -920,7 +940,7 @@ def encrypt_push_device_token(token: str) -> str:
     encryptor = push_token_store()
     if encryptor is None:
         raise RuntimeError("Push token encryption is not configured")
-    return encryptor.encrypt(token.encode("ascii")).decode("ascii")
+    return encryptor.encrypt_text(token, "ascii")
 
 
 def decrypt_push_device_token(ciphertext: str) -> str | None:
@@ -928,33 +948,47 @@ def decrypt_push_device_token(ciphertext: str) -> str | None:
     if encryptor is None:
         return None
     try:
-        token = encryptor.decrypt(ciphertext.encode("ascii")).decode("ascii")
+        token = encryptor.decrypt_text(ciphertext, "ascii")
     except Exception:
         return None
     return token if re.fullmatch(r"[0-9a-f]{32,512}", token) and len(token) % 2 == 0 else None
 
 
+def apns_signing_configuration(environment: str) -> tuple[str, str]:
+    if environment == "production":
+        key_id, private_key = APNS_PRODUCTION_KEY_ID, APNS_PRODUCTION_PRIVATE_KEY_BASE64
+    elif environment == "development":
+        key_id, private_key = APNS_SANDBOX_KEY_ID, APNS_SANDBOX_PRIVATE_KEY_BASE64
+    else:
+        raise ValueError("Invalid APNs environment")
+    if key_id or private_key:
+        if not key_id or not private_key:
+            raise ValueError("Incomplete environment-specific APNs configuration")
+        return key_id, private_key
+    return APNS_KEY_ID, APNS_PRIVATE_KEY_BASE64
+
+
 def apns_configuration_is_present() -> bool:
-    return bool(
-        PUSH_TOKEN_ENCRYPTION_KEY
-        and APNS_TEAM_ID
-        and APNS_KEY_ID
-        and APNS_PRIVATE_KEY_BASE64
-        and APNS_TOPIC
-    )
+    try:
+        signing_present = all(all(apns_signing_configuration(environment))
+                              for environment in ("production", "development"))
+    except ValueError:
+        return False
+    return bool(push_token_store() is not None and APNS_TEAM_ID and APNS_TOPIC and signing_present)
 
 
-def apns_private_key() -> ec.EllipticCurvePrivateKey:
+def apns_private_key(environment: str = "production") -> ec.EllipticCurvePrivateKey:
+    key_id, configured_private_key = apns_signing_configuration(environment)
     if not re.fullmatch(r"[A-Za-z0-9]{10}", APNS_TEAM_ID):
         raise ValueError("Invalid APNs team identifier")
-    if not re.fullmatch(r"[A-Za-z0-9]{10}", APNS_KEY_ID):
+    if not re.fullmatch(r"[A-Za-z0-9]{10}", key_id):
         raise ValueError("Invalid APNs key identifier")
     if not re.fullmatch(r"[A-Za-z0-9.-]{3,255}", APNS_TOPIC):
         raise ValueError("Invalid APNs topic")
     if APNS_TOPIC != APPLE_CLIENT_ID:
         raise ValueError("APNs topic does not match the Apple app identifier")
     try:
-        encoded = APNS_PRIVATE_KEY_BASE64.encode("ascii")
+        encoded = configured_private_key.encode("ascii")
         if len(encoded) > 32 * 1024:
             raise ValueError("APNs private key is too large")
         raw_key = base64.b64decode(encoded, validate=True)
@@ -969,30 +1003,31 @@ def apns_private_key() -> ec.EllipticCurvePrivateKey:
     return private_key
 
 
-def apns_configuration_fingerprint() -> str:
+def apns_configuration_fingerprint(environment: str = "production") -> str:
+    key_id, configured_private_key = apns_signing_configuration(environment)
     return hashlib.sha256(
-        f"{APNS_TEAM_ID}:{APNS_KEY_ID}:{APNS_TOPIC}:{APNS_PRIVATE_KEY_BASE64}".encode("utf-8")
+        f"{environment}:{APNS_TEAM_ID}:{key_id}:{APNS_TOPIC}:{configured_private_key}".encode("utf-8")
     ).hexdigest()
 
 
-def clear_apns_authentication_token_cache() -> None:
+def clear_apns_authentication_token_cache(environment: str | None = None) -> None:
     with APNS_AUTH_TOKEN_LOCK:
-        APNS_AUTH_TOKEN_CACHE.update(
-            {
-                "configuration_fingerprint": "",
-                "issued_at": 0,
-                "token": "",
-            }
-        )
+        if environment is None:
+            APNS_AUTH_TOKEN_CACHE.clear()
+        else:
+            APNS_AUTH_TOKEN_CACHE.pop(environment, None)
 
 
-def apns_authentication_token(now: datetime | None = None, *, force_refresh: bool = False) -> str:
+def apns_authentication_token(now: datetime | None = None, *, environment: str = "production",
+                              force_refresh: bool = False) -> str:
+    key_id, _ = apns_signing_configuration(environment)
     issued_at = int((now or datetime.now(timezone.utc)).timestamp())
-    configuration_fingerprint = apns_configuration_fingerprint()
+    configuration_fingerprint = apns_configuration_fingerprint(environment)
     with APNS_AUTH_TOKEN_LOCK:
-        cached_token = APNS_AUTH_TOKEN_CACHE.get("token")
-        cached_issued_at = APNS_AUTH_TOKEN_CACHE.get("issued_at")
-        cached_fingerprint = APNS_AUTH_TOKEN_CACHE.get("configuration_fingerprint")
+        cache = APNS_AUTH_TOKEN_CACHE.setdefault(environment, {})
+        cached_token = cache.get("token")
+        cached_issued_at = cache.get("issued_at")
+        cached_fingerprint = cache.get("configuration_fingerprint")
         if (
             not force_refresh
             and isinstance(cached_token, str)
@@ -1005,7 +1040,7 @@ def apns_authentication_token(now: datetime | None = None, *, force_refresh: boo
 
         header = base64url_encode(
             json.dumps(
-                {"alg": "ES256", "kid": APNS_KEY_ID},
+                {"alg": "ES256", "kid": key_id},
                 separators=(",", ":"),
                 sort_keys=True,
             ).encode("utf-8")
@@ -1018,11 +1053,11 @@ def apns_authentication_token(now: datetime | None = None, *, force_refresh: boo
             ).encode("utf-8")
         )
         signing_input = f"{header}.{claims}".encode("ascii")
-        signature_der = apns_private_key().sign(signing_input, ec.ECDSA(hashes.SHA256()))
+        signature_der = apns_private_key(environment).sign(signing_input, ec.ECDSA(hashes.SHA256()))
         signature_r, signature_s = utils.decode_dss_signature(signature_der)
         signature = signature_r.to_bytes(32, "big") + signature_s.to_bytes(32, "big")
         token = f"{header}.{claims}.{base64url_encode(signature)}"
-        APNS_AUTH_TOKEN_CACHE.update(
+        cache.update(
             {
                 "configuration_fingerprint": configuration_fingerprint,
                 "issued_at": issued_at,
@@ -1056,9 +1091,12 @@ def send_apns_request(
         return HTTPStatus.SERVICE_UNAVAILABLE, "ProviderDependencyUnavailable", None
     host = "api.push.apple.com" if environment == "production" else "api.sandbox.push.apple.com"
 
+    if environment not in ("production", "development"):
+        raise ValueError("Invalid APNs environment")
+
     def post(force_refresh: bool = False):
         headers = {
-            "authorization": f"bearer {apns_authentication_token(force_refresh=force_refresh)}",
+            "authorization": f"bearer {apns_authentication_token(environment=environment, force_refresh=force_refresh)}",
             "apns-topic": APNS_TOPIC,
             "apns-push-type": "alert",
             "apns-priority": "10",
@@ -1091,7 +1129,7 @@ def send_apns_request(
         response = post()
         status_code, reason, apns_id = parse_response(response)
         if int(status_code) == HTTPStatus.FORBIDDEN and reason in APNS_PROVIDER_TOKEN_REFRESH_REASONS:
-            clear_apns_authentication_token_cache()
+            clear_apns_authentication_token_cache(environment)
             response = post(force_refresh=True)
             status_code, reason, apns_id = parse_response(response)
     except Exception:
@@ -1365,7 +1403,7 @@ def encrypt_catalog_payload(raw):
     encryptor = qbo_token_store()
     if encryptor is None:
         raise RuntimeError("Catalog encryption is not configured")
-    return encryptor.encrypt(raw.encode()).decode()
+    return encryptor.encrypt_text(raw)
 
 
 @maintenance.operational
@@ -1474,7 +1512,7 @@ def decrypt_catalog_payload(ciphertext):
     if encryptor is None:
         return None
     try:
-        return encryptor.decrypt(ciphertext.encode()).decode()
+        return encryptor.decrypt_text(ciphertext)
     except Exception:
         return None
 
@@ -2297,7 +2335,8 @@ def push_notification_readiness_component(now: datetime | None = None) -> dict[s
             "The configured push-device encryption key is invalid.",
         )
     try:
-        apns_private_key()
+        for environment in ("production", "development"):
+            apns_private_key(environment)
     except ValueError:
         return readiness_component(
             "push-notifications",
@@ -2720,6 +2759,7 @@ def initialize_database() -> None:
         # to invent historical upload evidence during a migration or download.
         ensure_column(connection, "documents", "file_size_bytes", "INTEGER")
         ensure_column(connection, "documents", "file_sha256", "TEXT")
+        document_upload_storage.initialize(connection)
         ensure_column(connection, "documents", "upload_operation_id", "TEXT")
         ensure_column(connection, "documents", "upload_actor_email", "TEXT")
         ensure_column(connection, "documents", "upload_request_sha256", "TEXT")
@@ -3370,6 +3410,25 @@ NONRETRYABLE_APNS_ERROR_REASONS = {
 }
 
 
+def storage_rotation_gate():
+    return rotation_gate.RotationGate(DB_PATH.parent)
+
+
+def rotation_guarded(fallback):
+    def decorate(operation):
+        from functools import wraps
+        @wraps(operation)
+        def guarded(*args, **kwargs):
+            try:
+                with storage_rotation_gate().operation():
+                    return operation(*args, **kwargs)
+            except rotation_gate.Paused:
+                return dict(fallback) if isinstance(fallback, dict) else fallback
+        return guarded
+    return decorate
+
+
+@rotation_guarded(0)
 def deliver_pending_pushes(
     *,
     sender=send_apns_request,
@@ -3405,17 +3464,8 @@ def deliver_pending_pushes(
         for row in rows:
             token = decrypt_push_device_token(str(row["token_ciphertext"]))
             if token is None:
-                with db() as connection:
-                    connection.execute(
-                        """
-                        UPDATE push_deliveries
-                        SET status = 'failed', attempts = attempts + 1,
-                            last_attempt_at = ?, last_error_code = 'TokenDecryptFailed', updated_at = ?
-                        WHERE id = ? AND status = 'pending'
-                        """,
-                        (checked_at.isoformat(), checked_at.isoformat(), row["id"]),
-                    )
-                    deactivate_push_devices(connection, device_id=str(row["device_id"]))
+                # A storage/key mismatch is not an APNs rejection. Preserve the
+                # pending delivery, attempt budget and device for safe recovery.
                 continue
             collapse_id = hashlib.sha256(str(row["event_key"]).encode("utf-8")).hexdigest()[:32]
             try:
@@ -3530,6 +3580,14 @@ def billing_estimate_queue() -> billing_estimate_jobs.EstimateJobs:
     return billing_estimate_jobs.EstimateJobs(db, publisher)
 
 
+@rotation_guarded(False)
+def run_pending_estimate() -> bool:
+    # Hold the shared lock from the claim through provider I/O and persistence.
+    if maintenance.enabled():
+        return False
+    return billing_estimate_queue().run_one()
+
+
 def billing_estimate_worker() -> None:
     if maintenance.enabled():
         return None
@@ -3540,7 +3598,7 @@ def billing_estimate_worker() -> None:
             # Serial work stays bounded per wake. Further due rows wait for the
             # next tick; unavailable rows keep a durable not-before timestamp.
             for _ in range(10):
-                if not billing_estimate_queue().run_one():
+                if not run_pending_estimate():
                     break
         except Exception:
             # The job/attempt fences remain durable. An unexpected failure is
@@ -3666,6 +3724,7 @@ def record_backup_automation(payload: dict[str, object]) -> None:
         pass
 
 
+@rotation_guarded({"outcome": "rotation-paused"})
 def run_scheduled_backup_if_due(now: datetime | None = None, *, force: bool = False) -> dict[str, object]:
     """Create, verify, and retain an in-service backup once the last verified one reaches the interval.
 
@@ -4106,9 +4165,23 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         self.send_cors_headers()
         self.end_headers()
 
+    def rotation_request(self, operation, *, health=False):
+        if health and urlparse(self.path).path == "/health":
+            return operation()
+        try:
+            with storage_rotation_gate().operation():
+                return operation()
+        except rotation_gate.Paused:
+            self.close_connection = True
+            self.write_json({"error": "Temporarily unavailable during storage maintenance", "code": "storage_rotation_paused"},
+                            status=HTTPStatus.SERVICE_UNAVAILABLE)
+
     def do_GET(self) -> None:
         if self.maintenance_admission("GET"):
             return
+        self.rotation_request(self._do_GET, health=True)
+
+    def _do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == google_connections.CALLBACK_PATH:
             self.handle_google_callback(parsed)
@@ -4383,6 +4456,9 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self.maintenance_admission("POST"):
             return
+        self.rotation_request(self._do_POST)
+
+    def _do_POST(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path.startswith("/portal/") and parsed.path.endswith("/estimate-response"):
             token = unquote(
@@ -4571,6 +4647,9 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if self.maintenance_admission("DELETE"):
             return
+        self.rotation_request(self._do_DELETE)
+
+    def _do_DELETE(self) -> None:
         parsed = urlparse(self.path)
         if self.principal() is None:
             self.write_json({"error": "Unauthorized"}, status=HTTPStatus.UNAUTHORIZED, require_auth=False)
@@ -5109,6 +5188,21 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
                              "code": "storage_unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
 
     def handle_staff_workspace_source(self, parsed, *, method):
+        # Bound body parsing, encrypted results, and response buffers together.
+        # GETs do not consume the mutation slot.
+        if method != "POST":
+            return self._handle_staff_workspace_source(parsed, method=method)
+        slots = WORKSPACE_SOURCE_SLOTS
+        if not slots.acquire(timeout=0.25):
+            self.write_json({"error": "Workspace source capacity is busy; retain the pending request and retry later",
+                             "code": "capacity_busy"}, status=HTTPStatus.SERVICE_UNAVAILABLE, require_auth=False)
+            return
+        try:
+            return self._handle_staff_workspace_source(parsed, method=method)
+        finally:
+            slots.release()
+
+    def _handle_staff_workspace_source(self, parsed, *, method):
         if not self.require_application_session():
             return
         shares = cloudkit_staff_shares.StaffShares(db, record_audit_event,
@@ -5512,7 +5606,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         self.write_json({"error": "Field collection assignment management access required"}, status=HTTPStatus.FORBIDDEN, require_auth=False)
         return False
 
-    def read_json(self, *, maximum_bytes: int = 1024 * 1024) -> dict[str, object]:
+    def read_json(self, *, maximum_bytes: int = 1024 * 1024, release_raw_before_parse=False) -> dict[str, object]:
         # Most JSON routes carry metadata, not documents. Bound allocations
         # before reading; document uploads opt into their existing larger cap.
         # JSONDecodeError preserves the error contract of all existing callers.
@@ -5532,6 +5626,10 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         data = self.rfile.read(length)
         if len(data) != length:
             raise json.JSONDecodeError("Request body is incomplete", "", 0)
+        if release_raw_before_parse:
+            text = data.decode("utf-8")
+            del data
+            return json.loads(text)
         return json.loads(data.decode("utf-8"))
 
     def read_limited_body(self, maximum_bytes: int) -> bytes:
@@ -6965,13 +7063,14 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         if document_contains_financial_data(row) and not (self.has_maintenance_agreement_document_access() if document_is_maintenance_agreement(row) else self.has_billing_document_access()):
             self.write_json({"error": "Document access is required"}, status=HTTPStatus.FORBIDDEN)
             return
-        if not DOCUMENT_DOWNLOAD_SLOTS.acquire(blocking=False):
+        slots = DOCUMENT_DOWNLOAD_SLOTS
+        if not slots.acquire(blocking=False):
             self.write_json({"error": "Document recovery capacity is busy; retry later"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
             return
         try:
             try:
                 document_storage.content_proof(row)
-                document_storage.read_document(STORAGE_ROOT, row["stored_path"], expected_bytes=row["file_size_bytes"], expected_sha256=row["file_sha256"])
+                document_storage.verify_document(STORAGE_ROOT, row["stored_path"], expected_bytes=row["file_size_bytes"], expected_sha256=row["file_sha256"])
             except document_storage.DocumentReadError as error:
                 self.write_json({"error": str(error)}, status=error.status)
                 return
@@ -6983,7 +7082,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
             envelope["document"] = document_record(row)
             self.write_json(envelope)
         finally:
-            DOCUMENT_DOWNLOAD_SLOTS.release()
+            slots.release()
 
     def _replay_document_upload(self, operation_id, request_digest, original_principal) -> bool:
         if operation_id is None:
@@ -6997,7 +7096,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
             return True
         try:
             document_storage.content_proof(row)
-            document_storage.read_document(STORAGE_ROOT, row["stored_path"], expected_bytes=row["file_size_bytes"], expected_sha256=row["file_sha256"])
+            document_storage.verify_document(STORAGE_ROOT, row["stored_path"], expected_bytes=row["file_size_bytes"], expected_sha256=row["file_sha256"])
         except document_storage.DocumentReadError as error:
             self.write_json({"error": str(error)}, status=error.status)
             return True
@@ -7013,14 +7112,15 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
     def store_document(self) -> None:
         # Refuse excess work before reading its body; never queue large bodies
         # in application memory. Keep slots through storage and response cleanup.
-        if not DOCUMENT_UPLOAD_SLOTS.acquire(blocking=False):
+        slots = DOCUMENT_UPLOAD_SLOTS
+        if not slots.acquire(blocking=False):
             self.write_json({"error": "Document upload capacity is busy; retry later"},
                             status=HTTPStatus.SERVICE_UNAVAILABLE)
             return
         try:
-            self._store_document()
+            DOCUMENT_UPLOAD_ALLOCATOR.run(self._store_document)
         finally:
-            DOCUMENT_UPLOAD_SLOTS.release()
+            slots.release()
 
     def _store_document(self) -> None:
         # Base64 adds roughly one third overhead. Reject oversized declared
@@ -7034,7 +7134,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
             self.write_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
             return
         try:
-            payload = self.read_json(maximum_bytes=((MAX_DOCUMENT_BYTES + 2) // 3) * 4 + 8192)
+            payload = self.read_json(maximum_bytes=((MAX_DOCUMENT_BYTES + 2) // 3) * 4 + 8192, release_raw_before_parse=True)
         except json.JSONDecodeError:
             self.write_json({"error": "Invalid JSON"}, status=HTTPStatus.BAD_REQUEST)
             return
@@ -7058,16 +7158,22 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
             self.write_json({"error": "Use a safe filename and content type"}, status=HTTPStatus.BAD_REQUEST)
             return
         kind = safe_filename(str(payload.get("kind") or "document")).lower()
-        data_base64 = payload.get("dataBase64")
+        if kind in {".", ".."} or not document_storage.header_text(kind, 255):
+            self.write_json({"error": "Use a document kind that names a storage directory"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        data_base64 = payload.pop("dataBase64", None)
         if not isinstance(data_base64, str) or not data_base64:
             self.write_json({"error": "Missing dataBase64"}, status=HTTPStatus.BAD_REQUEST)
             return
 
         try:
-            data = base64.b64decode(data_base64, validate=True)
+            data = document_upload_encoding.decode_base64(data_base64)
         except ValueError:
             self.write_json({"error": "Invalid base64 document data"}, status=HTTPStatus.BAD_REQUEST)
             return
+        # The encoded body is not needed by metadata, proof or storage. Keeping
+        # it here overlaps a 4/3-size string with decoded bytes and file readers.
+        del data_base64
         if len(data) > MAX_DOCUMENT_BYTES:
             self.write_json({"error": "Document exceeds the configured upload limit"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return
@@ -7135,74 +7241,65 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         if self._replay_document_upload(operation_id, request_digest, original_principal):
             return
-        document_id = str(uuid.uuid4())
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        destination_dir = STORAGE_ROOT / kind / today
-        destination_dir.mkdir(parents=True, exist_ok=True)
-        destination = destination_dir / f"{document_id}-{filename}"
         try:
-            # Reserve a new name exclusively; cleanup may only unlink this inode.
-            with destination.open("xb"):
-                pass
-            owned_destination = destination.lstat()
-            document_storage.write_document_bytes(destination, data)
-            document_storage.read_document(STORAGE_ROOT, destination, expected_bytes=len(data),
-                                           expected_sha256=hashlib.sha256(data).hexdigest())
-        except (OSError, document_storage.DocumentReadError):
-            self.write_json({"error": "Company document storage is unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
-            return
-        self._principal = None
-        self._principal_checked = False
-        if self.principal() is None or self.principal() != original_principal:
-            self.write_json({"error": "Document access changed during upload"}, status=HTTPStatus.FORBIDDEN)
-            return
-        created_at = utc_now()
-        try:
-            with db() as connection:
-                connection.execute(
-                    """
-                    INSERT INTO documents(
-                        id, filename, content_type, kind, service_call_id, invoice_id, estimate_id,
-                        maintenance_contract_id, customer_equipment_id, equipment_name, customer_name,
-                        stored_path, created_at, file_size_bytes, file_sha256, upload_operation_id, upload_actor_email, upload_request_sha256
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        document_id,
-                        filename,
-                        content_type,
-                        kind,
-                        service_call_id,
-                        invoice_id,
-                        estimate_id,
-                        maintenance_contract_id,
-                        customer_equipment_id,
-                        equipment_name,
-                        customer_name,
-                        str(destination),
-                        created_at,
-                        len(data),
-                        file_digest,
-                        operation_id,
-                        original_principal["email"] if operation_id else None,
-                        request_digest if operation_id else None,
-                    ),
-                )
-        except sqlite3.IntegrityError:
-            # Another process may have committed this operation after preflight.
-            # Its verified response wins; never create a second metadata row.
-            if operation_id is not None:
-                with db() as connection:
-                    winner = connection.execute("SELECT stored_path FROM documents WHERE upload_operation_id=?", (operation_id,)).fetchone()
-                    referenced = connection.execute("SELECT 1 FROM documents WHERE stored_path=?", (str(destination),)).fetchone()
-                current = destination.lstat()
-                if (winner is not None and winner["stored_path"] != str(destination) and referenced is None
-                        and not destination.is_symlink()
-                        and (current.st_dev, current.st_ino) == (owned_destination.st_dev, owned_destination.st_ino)):
-                    destination.unlink()
+            with document_upload_storage.Admission(db, STORAGE_ROOT, DB_PATH) as admission:
+                # Another process may have committed while this request was
+                # waiting for storage admission. Replay before reserving bytes.
                 if self._replay_document_upload(operation_id, request_digest, original_principal):
                     return
-            raise
+                reservation = admission.reserve(operation_id, original_principal['email'], request_digest, len(data), file_digest)
+                document_id = reservation['id']
+                destination = admission.prepare(reservation, data)
+                document_storage.verify_document(STORAGE_ROOT, destination, expected_bytes=len(data), expected_sha256=file_digest)
+                self._principal = None
+                self._principal_checked = False
+                if self.principal() is None or self.principal() != original_principal:
+                    self.write_json({"error": "Document access changed during upload"}, status=HTTPStatus.FORBIDDEN)
+                    return
+                created_at = utc_now()
+                try:
+                    with db() as connection:
+                        admission.validate(reservation)
+                        connection.execute(
+                            """
+                            INSERT INTO documents(
+                                id, filename, content_type, kind, service_call_id, invoice_id, estimate_id,
+                                maintenance_contract_id, customer_equipment_id, equipment_name, customer_name,
+                                stored_path, created_at, file_size_bytes, file_sha256, upload_operation_id, upload_actor_email, upload_request_sha256
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                document_id,
+                                filename,
+                                content_type,
+                                kind,
+                                service_call_id,
+                                invoice_id,
+                                estimate_id,
+                                maintenance_contract_id,
+                                customer_equipment_id,
+                                equipment_name,
+                                customer_name,
+                                str(destination),
+                                created_at,
+                                len(data),
+                                file_digest,
+                                operation_id,
+                                original_principal["email"] if operation_id else None,
+                                request_digest if operation_id else None,
+                            ),
+                        )
+                        admission.complete(reservation, connection)
+                except sqlite3.IntegrityError:
+                    # Preserve ledger-owned bytes if a non-cooperating older
+                    # writer won. Never sweep uncertain files during rollout.
+                    if self._replay_document_upload(operation_id, request_digest, original_principal):
+                        return
+                    raise
+        except (document_upload_storage.StorageAdmissionError, document_storage.DocumentReadError, OSError, sqlite3.Error) as error:
+            status = error.status if isinstance(error, document_upload_storage.StorageAdmissionError) else HTTPStatus.SERVICE_UNAVAILABLE
+            self.write_json({"error": str(error) if isinstance(error, document_upload_storage.StorageAdmissionError) else "Company document storage is unavailable"}, status=status)
+            return
 
         principal = self.principal() or {}
         record_audit_event(principal.get("email") if isinstance(principal.get("email"), str) else None, "upload", "document", document_id)
@@ -7371,6 +7468,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         service = qbo_document_uploads.DocumentUploads(
             db, lambda context, authorize: DocumentQBOProvider(context, authorize, qbo_authorized_bearer),
             encrypt_catalog_payload, decrypt_catalog_payload, record_audit_event,
+            ciphertext_revision=qbo_ciphertext_revision,
         )
         suffix = parsed.path.removeprefix("/api/qbo-document-uploads")
         parts = suffix[1:].split("/") if suffix.startswith("/") else []
@@ -7449,6 +7547,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         adopter = qbo_link_adoption.LinkAdopter(
             db, lambda context, authorize: BillingQBOProvider(context, authorize, qbo_authorized_bearer),
             encrypt_catalog_payload, decrypt_catalog_payload, record_audit_event,
+            ciphertext_revision=qbo_ciphertext_revision,
         )
         session_id = self._application_session_id
         suffix = parsed.path.removeprefix("/api/qbo-link-reviews")
@@ -7570,7 +7669,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         return google_connections.GoogleConnections(db, record_audit_event,
             client_id=GOOGLE_WEB_CLIENT_ID, client_secret=GOOGLE_WEB_CLIENT_SECRET,
             redirect_uri=GOOGLE_WEB_REDIRECT_URI, encryption_key=GOOGLE_TOKEN_ENCRYPTION_KEY,
-            allowed_domain=GOOGLE_ALLOWED_DOMAIN)
+            allowed_domain=GOOGLE_ALLOWED_DOMAIN, keyring_configuration=GOOGLE_STORAGE_KEYRING)
 
     def google_mail_service(self):
         return google_mail.GoogleMail(self.google_connection_service())
@@ -7639,7 +7738,9 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
                 query = {key: values[0] for key, values in query.items()}
                 google_mail.fields(query, ("companyID", "grantID"), ("folder", "query", "pageToken", "maxResults"))
                 context = service.context(self._application_session_id, query.pop("companyID"), query.pop("grantID"))
-                if route == ["messages"]:
+                if route == ["hood-review"] and not query and not parsed.params:
+                    result = hood_review.reviewer(context)
+                elif route == ["messages"]:
                     result = service.page(context, folder=query.pop("folder", "Inbox"), query=query.pop("query", ""),
                         page_token=query.pop("pageToken", None), maximum=int(query.pop("maxResults", "25")))
                 elif route == ["outbox"]:
@@ -7658,6 +7759,14 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
                     result = (service.recover_send if original["kind"] == "send" else service.recover_action)(context, route[1])
                 else:
                     raise google_mail.failure()
+            elif method == "POST" and route == ["hood-review"] and not parsed.query and not parsed.params:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0])
+                        or self.headers.get("Transfer-Encoding") is not None):
+                    raise google_mail.failure()
+                payload = google_connections.strict_json(self.read_limited_body(8192))
+                result = hood_review.submit(service, self._application_session_id, payload,
+                    storage_root=STORAGE_ROOT, slots=DOCUMENT_DOWNLOAD_SLOTS, maximum=MAX_DOCUMENT_BYTES)
             elif method == "POST" and not parsed.query:
                 maximum = google_mail.MAX_MESSAGE_BYTES if route == ["outbox"] else 8192
                 payload = google_connections.strict_json(self.read_limited_body(maximum))
@@ -8298,7 +8407,8 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
     def document_download_capacity(self):
         # Keep verified bytes admitted until the socket write finishes or fails.
         # Streaming before proof/revocation checks would expose unverified bytes.
-        if not DOCUMENT_DOWNLOAD_SLOTS.acquire(blocking=False):
+        slots = DOCUMENT_DOWNLOAD_SLOTS
+        if not slots.acquire(blocking=False):
             self.write_json({"error": "Document download capacity is busy; retry later"},
                             status=HTTPStatus.SERVICE_UNAVAILABLE)
             yield False
@@ -8306,7 +8416,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
         try:
             yield True
         finally:
-            DOCUMENT_DOWNLOAD_SLOTS.release()
+            slots.release()
 
     def write_media_bytes(self, data: bytes, content_type: str, filename: str) -> None:
         safe_name = safe_filename(filename)
@@ -8396,6 +8506,7 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
                          "/api/google/drive/billing-pdf-intents/[redacted]", message)
         message = re.sub(r"/api/qbo/change-capture(?:\?[^\s\"]*)?", "/api/qbo/change-capture", message)
         message = re.sub(r"/api/qbo-document-uploads(?:[/?][^\s\"]*)?", "/api/qbo-document-uploads/[redacted]", message)
+        message = re.sub(r"/api/document-uploads(?:[/?][^\s\"]*)?", "/api/document-uploads/[redacted]", message)
         message = re.sub(r"/api/field-payment-review(?:/context)?(?:\?[^\s\"]*)?", "/api/field-payment-review", message)
         message = re.sub(r"/api/time-worker-mappings(?:[/?][^\s\"]*)?", "/api/time-worker-mappings/[redacted]", message)
         message = re.sub(r"/api/workspace/staff-shares(?:[/?][^\s\"]*)?", "/api/workspace/staff-shares/[redacted]", message)
@@ -8426,15 +8537,58 @@ def configure_live_logging() -> None:
                 pass
 
 
-def main() -> None:
+def validate_storage_keyrings() -> None:
+    """Reject malformed staged settings before schema writes or worker startup."""
+    for domain, legacy, configuration in (
+        ("qbo", QBO_TOKEN_ENCRYPTION_KEY, QBO_STORAGE_KEYRING),
+        ("google", GOOGLE_TOKEN_ENCRYPTION_KEY, GOOGLE_STORAGE_KEYRING),
+        ("push", PUSH_TOKEN_ENCRYPTION_KEY, PUSH_STORAGE_KEYRING),
+    ):
+        if configuration:
+            try:
+                storage_keyring.StorageKeyring(domain, legacy, configuration)
+            except ValueError:
+                raise SystemExit("Invalid staged storage keyring configuration") from None
+
+
+def load_protected_storage_keyrings() -> None:
+    global QBO_STORAGE_KEYRING, GOOGLE_STORAGE_KEYRING, PUSH_STORAGE_KEYRING
+    path = os.environ.get('GUNNAIRE_STORAGE_KEYRING_FILE', '').strip()
+    if not path:
+        return
+    # An explicit file is authoritative; reject ambiguous environment overrides.
+    if any(os.environ.get(name, '').strip() for name in (
+            'GUNNAIRE_QBO_STORAGE_KEYRING', 'GUNNAIRE_GOOGLE_STORAGE_KEYRING', 'GUNNAIRE_PUSH_STORAGE_KEYRING')):
+        raise SystemExit('Conflicting storage keyring sources')
+    try:
+        settings = storage_keyring_file.load(path, {
+            'qbo': QBO_TOKEN_ENCRYPTION_KEY, 'google': GOOGLE_TOKEN_ENCRYPTION_KEY,
+            'push': PUSH_TOKEN_ENCRYPTION_KEY})
+    except ValueError:
+        raise SystemExit('Protected storage keyring file is invalid or unavailable') from None
+    QBO_STORAGE_KEYRING, GOOGLE_STORAGE_KEYRING, PUSH_STORAGE_KEYRING = (
+        settings['qbo'], settings['google'], settings['push'])
+
+
+def initialize_runtime(*, start_estimates: bool = True) -> None:
     if AUTH_MODE == "api-token" and not API_TOKEN:
         raise SystemExit("Set GUNNAIRE_BACKEND_API_TOKEN before starting api-token mode.")
     configure_live_logging()
-    initialize_database()
+    load_protected_storage_keyrings()
+    validate_storage_keyrings()
+    document_upload_storage.Policy.from_environment()
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with storage_rotation_gate().operation():
+        initialize_database()
     STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
     start_push_delivery_worker()
-    start_billing_estimate_worker()
+    if start_estimates:
+        start_billing_estimate_worker()
     start_backup_worker()
+
+
+def main() -> None:
+    initialize_runtime()
     server = BoundedBusinessServer((HOST, PORT), GunnAireBackendHandler)
     print(f"GunnAire backend listening on http://{HOST}:{PORT}")
     print(f"Service version: {SERVICE_VERSION}")
