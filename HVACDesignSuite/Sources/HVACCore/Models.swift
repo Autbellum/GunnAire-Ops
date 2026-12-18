@@ -361,8 +361,10 @@ public struct EquipmentSpec: Identifiable, Codable, Sendable, Equatable {
 ///                          up to 125% in a heating-dominant climate   (§4-4)
 ///   Supplemental heat      sized from the equipment balance point     (§4-8)
 ///
-/// Two things this corrects. The lower cooling bound is 100%, not 95%: equipment that
-/// cannot meet the load is not a near miss, it is undersized. And a heat pump's *heating*
+/// The lower cooling bound defaults to 95% of the total load, the window the owner
+/// specified for this suite (Dec 18, 2026). The sensible and latent checks still compare
+/// each capacity with its own load, so a selection below 100% of total also has to clear
+/// those. Each project can change the floor in its sizing limits. And a heat pump's *heating*
 /// output carries no percentage cap at all — it is sized by its balance point with
 /// supplemental heat covering the shortfall, because sizing the compressor to the heating
 /// load would oversize cooling badly. The 125% is a *cooling* allowance granted to heat
@@ -376,7 +378,7 @@ public struct SizingLimits: Codable, Sendable, Equatable {
     public var furnaceHeatingMaximumFraction: Double
 
     public static let standard = SizingLimits(
-        coolingMinimumFraction: 1.00,
+        coolingMinimumFraction: 0.95,
         airConditionerCoolingMaximum: 1.15,
         heatPumpCoolingMaximumCoolingDominant: 1.15,
         heatPumpCoolingMaximumHeatingDominant: 1.25,

@@ -308,6 +308,36 @@ final class EquipmentSelectionTests: XCTestCase {
         XCTAssertEqual(result.checks.first { $0.name == "Total cooling capacity" }?.status, .fail)
     }
 
+    func testStandardCoolingFloorIsNinetyFivePercent() {
+        XCTAssertEqual(SizingLimits.standard.coolingMinimumFraction, 0.95, accuracy: 1e-12)
+    }
+
+    /// 97% of the total load is inside the 95% floor, so the total check passes. The
+    /// sensible and latent checks still compare each capacity with its own load.
+    func testTotalCapacityAtNinetySevenPercentPassesTheTotalWindow() throws {
+        let load = load(sensible: 18_000, latent: 6_000, heating: 30_000)
+        let equipment = EquipmentSpec(type: .airConditioner, totalCoolingCapacityBtuh: 23_300,
+                                      sensibleCoolingCapacityBtuh: 18_000,
+                                      heatingCapacityBtuh: 0, maximumAirflowCFM: 1_000,
+                                      blowerExternalStaticPressure: 0.5)
+        let result = try evaluate(equipment, against: load)
+        XCTAssertEqual(result.checks.first { $0.name == "Total cooling capacity" }?.status, .pass)
+        XCTAssertEqual(result.checks.first { $0.name == "Sensible capacity" }?.status, .pass)
+        XCTAssertEqual(result.checks.first { $0.name == "Latent capacity" }?.status, .fail)
+    }
+
+    func testTotalCapacityBelowNinetyFivePercentFailsTheTotalWindow() throws {
+        let load = load(sensible: 18_000, latent: 6_000, heating: 30_000)
+        let equipment = EquipmentSpec(type: .airConditioner, totalCoolingCapacityBtuh: 22_600,
+                                      sensibleCoolingCapacityBtuh: 18_000,
+                                      heatingCapacityBtuh: 0, maximumAirflowCFM: 1_000,
+                                      blowerExternalStaticPressure: 0.5)
+        let result = try evaluate(equipment, against: load)
+        let check = try XCTUnwrap(result.checks.first { $0.name == "Total cooling capacity" })
+        XCTAssertEqual(check.status, .fail)
+        XCTAssertTrue(check.detail.contains("below the 95% minimum"))
+    }
+
     /// The case Manual S exists to catch: total capacity is inside the window, but the
     /// coil is the wrong shape and cannot remove the moisture.
     func testLatentShortfallFailsEvenWhenTotalCapacityPasses() throws {
