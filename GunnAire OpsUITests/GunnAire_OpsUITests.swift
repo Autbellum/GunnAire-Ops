@@ -6253,7 +6253,13 @@ final class GunnAire_OpsUITests: XCTestCase {
             // Hosted accessibility snapshots can consume several seconds before
             // the first predicate result. Keep a bounded wait and the exact
             // value/trait/action assertions; never tap again to mask a lost tap.
-            let result = XCTWaiter.wait(for: [changed], timeout: 8)
+            // Measured poll cost here is about 2 s per evaluation, so 8 s bought
+            // only about four samples; this passed on main with roughly a second
+            // and a half of margin and tipped over on a slower runner. Ten seconds
+            // matches the bound this file already adopted twice on CI evidence.
+            // The assertion is unchanged, so a selection that never registers
+            // still fails rather than passing slowly.
+            let result = XCTWaiter.wait(for: [changed], timeout: 10)
             if result != .completed {
                 retainNavigationFailure(app, name: "Existing link selection state did not settle")
             }
