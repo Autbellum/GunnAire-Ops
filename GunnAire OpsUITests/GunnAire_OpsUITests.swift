@@ -5551,7 +5551,15 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertTrue(composerNavigation.buttons["SaveBillingDocument"].waitForExistence(timeout: 4),
                       "Create must stay in the sheet toolbar, not below the visible form.")
         XCTAssertEqual(app.buttons.matching(identifier: "SaveBillingDocument").count, 1)
-        XCTAssertTrue(waitForHittable(save, timeout: 4))
+        // The last pinned override in this file, and CI has now failed it in two
+        // of the three composer variants on two different branches. The 4 s is
+        // consumed by the wait's OWN evaluation cost, not by an unready control:
+        // the captured log shows `Checking existence of Keyboard` followed by two
+        // retries inside the bound. The hardware variant also still has the
+        // keyboard up here, so the keyboard-overlap branch runs. Use the 10 s
+        // default the helper already carries for this reason; it returns the
+        // moment the control is hittable, so a passing run is unaffected.
+        XCTAssertTrue(waitForHittable(save))
         XCTAssertTrue(composerNavigation.frame.contains(save.frame), "The full primary action must be visible.")
         XCTAssertTrue(save.isEnabled); save.tap()
         let savedCustomer = app.staticTexts["ManagementBillingSavedCustomer"]

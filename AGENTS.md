@@ -1698,3 +1698,32 @@ at the start of every turn; append to it rather than rewriting it.
   settle fix was written for, failing on main without my merge in it — so the post-typing sampling
   defect is not confined to this branch. If PR #27 is abandoned, `settledValue(of:equals:)` is the
   piece worth carrying to whichever branch survives.
+
+- 2026-12-17 Claude, Autofix on PR #27 "iPad 2 of 2" at head `8393b07` (the merge this session
+  resolved on 2026-10-10 and held; it has since been pushed, so that decision was made elsewhere).
+  Six of seven checks pass. The single failure is
+  `testInvoiceComposerBrowsesCategoriesEditsRepeatedBundleMembersAndSavesOriginal` at
+  `GunnAire_OpsUITests.swift:5554`, `XCTAssertTrue(waitForHittable(save, timeout: 4))`.
+  **This is the same defect PR #101 already diagnosed and fixed, and #101 was never merged.** The
+  mechanism is confirmed identical against that October evidence rather than assumed: the wait
+  begins at t=123.84 s, `Checking existence of Keyboard` runs at t=125.04 s, two retries follow at
+  t=127.15/127.16 s, and the 4 s bound expires about t=127.84 — the same signature as #101's
+  shard-1 failure (123.84/125.04/127.15 here against 112.18/113.09/115.42 there). The 4 s is spent
+  on the wait's own evaluation cost, not on an unready control.
+  Also confirmed: the `settledValue(of:equals:)` work from `e518d95` is on this branch (12 call
+  sites) and is holding — `testBundleComposerSavesAfterHardwareKeyboardSelectAll` passed, and the
+  estimate variant has not failed since.
+  Fix: removed the override so the site uses the helper's 10 s default, exactly as #101 does. CI
+  has now failed this one line in two of the three `exerciseBundleComposer` variants across two
+  different branches and on main's own `6e27407`, which retires the 2026-09-25 reasoning that this
+  site has "no keyboard transition before it". It was the last pinned override in the file; the
+  remaining three are two deliberate 1 s fast probes and an existing 10 s.
+  NOTHING WEAKENED: `XCTAssert` 2891 and `XCTFail` 10 before and after, 193 test methods before and
+  after; the one removed line is the same assertion with its bound changed. No app source touched.
+  Verified: `swiftc -frontend -parse` exit 0; `git diff --check` clean; 20/20 workflow-shard and
+  native-execution contract tests pass. CoreSimulator remains unreachable from this sandbox, so no
+  UI test ran here and CI is the gate.
+  STANDING ITEM, unchanged and now two months old: **PR #101 is still open and unmerged** (head
+  `f2cc531`, untouched since 2026-10-11). It carries this same fix plus the settle family for
+  `main`, where the defect also lives. Until it merges, main keeps failing the composer journeys
+  and every branch cut from main inherits that. PR #27 is also still a DRAFT.
