@@ -312,18 +312,36 @@ final class EquipmentSelectionTests: XCTestCase {
         XCTAssertEqual(SizingLimits.standard.coolingMinimumFraction, 0.95, accuracy: 1e-12)
     }
 
-    /// 97% of the total load is inside the 95% floor, so the total check passes. The
-    /// sensible and latent checks still compare each capacity with its own load.
-    func testTotalCapacityAtNinetySevenPercentPassesTheTotalWindow() throws {
+    /// 97% of the total load, with sensible and latent each above 95% of their own loads,
+    /// passes all three capacity checks.
+    func testNinetySevenPercentPassesTotalSensibleAndLatentChecks() throws {
         let load = load(sensible: 18_000, latent: 6_000, heating: 30_000)
         let equipment = EquipmentSpec(type: .airConditioner, totalCoolingCapacityBtuh: 23_300,
-                                      sensibleCoolingCapacityBtuh: 18_000,
+                                      sensibleCoolingCapacityBtuh: 17_500,   // 97.2%, leaves 5,800 latent (96.7%)
+                                      heatingCapacityBtuh: 0, maximumAirflowCFM: 1_000,
+                                      blowerExternalStaticPressure: 0.5)
+        let result = try evaluate(equipment, against: load)
+        XCTAssertEqual(result.checks.first { $0.name == "Total cooling capacity" }?.status, .pass)
+        let sensible = try XCTUnwrap(result.checks.first { $0.name == "Sensible capacity" })
+        XCTAssertEqual(sensible.status, .pass)
+        XCTAssertTrue(sensible.detail.contains("within the 95% minimum"))
+        XCTAssertEqual(result.checks.first { $0.name == "Latent capacity" }?.status, .pass)
+    }
+
+    /// Total capacity inside the window does not excuse a part below 95% of its own load.
+    func testLatentBelowNinetyFivePercentFailsEvenAtNinetySevenPercentTotal() throws {
+        let load = load(sensible: 18_000, latent: 6_000, heating: 30_000)
+        let equipment = EquipmentSpec(type: .airConditioner, totalCoolingCapacityBtuh: 23_300,
+                                      sensibleCoolingCapacityBtuh: 18_000,   // leaves 5,300 latent (88%)
                                       heatingCapacityBtuh: 0, maximumAirflowCFM: 1_000,
                                       blowerExternalStaticPressure: 0.5)
         let result = try evaluate(equipment, against: load)
         XCTAssertEqual(result.checks.first { $0.name == "Total cooling capacity" }?.status, .pass)
         XCTAssertEqual(result.checks.first { $0.name == "Sensible capacity" }?.status, .pass)
-        XCTAssertEqual(result.checks.first { $0.name == "Latent capacity" }?.status, .fail)
+        let latent = try XCTUnwrap(result.checks.first { $0.name == "Latent capacity" })
+        XCTAssertEqual(latent.status, .fail)
+        XCTAssertTrue(latent.detail.contains("below 95%"))
+        XCTAssertFalse(result.isAcceptable)
     }
 
     func testTotalCapacityBelowNinetyFivePercentFailsTheTotalWindow() throws {

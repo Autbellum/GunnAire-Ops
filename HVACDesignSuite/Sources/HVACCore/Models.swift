@@ -362,9 +362,9 @@ public struct EquipmentSpec: Identifiable, Codable, Sendable, Equatable {
 ///   Supplemental heat      sized from the equipment balance point     (§4-8)
 ///
 /// The lower cooling bound defaults to 95% of the total load, the window the owner
-/// specified for this suite (Dec 18, 2026). The sensible and latent checks still compare
-/// each capacity with its own load, so a selection below 100% of total also has to clear
-/// those. Each project can change the floor in its sizing limits. And a heat pump's *heating*
+/// specified for this suite (Dec 18, 2026). The same floor applies to sensible and latent
+/// capacity, each against its own load, so a selection at 95% of total can pass only when
+/// both parts also reach 95%. Each project can change the floor in its sizing limits. And a heat pump's *heating*
 /// output carries no percentage cap at all — it is sized by its balance point with
 /// supplemental heat covering the shortfall, because sizing the compressor to the heating
 /// load would oversize cooling badly. The 125% is a *cooling* allowance granted to heat

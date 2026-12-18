@@ -160,14 +160,14 @@ public enum EquipmentCatalog {
             let latent = nominalTotal - sensible
             // A nominal split that cannot cover the calculated split is reported rather
             // than silently offered, because sensible and latent must be met separately.
-            if sensible < load.coolingSensibleBtuh {
-                notes.append(String(format: "%.1f ton: nominal sensible %.0f Btu/h would not cover the %.0f Btu/h sensible load at an assumed SHR of %.2f.",
-                                    tons, sensible, load.coolingSensibleBtuh, sensibleHeatRatio))
+            if sensible < load.coolingSensibleBtuh * floor {
+                notes.append(String(format: "%.1f ton: nominal sensible %.0f Btu/h is below %.0f%% of the %.0f Btu/h sensible load at an assumed SHR of %.2f.",
+                                    tons, sensible, floor * 100, load.coolingSensibleBtuh, sensibleHeatRatio))
                 continue
             }
-            if latent < load.coolingLatentBtuh {
-                notes.append(String(format: "%.1f ton: nominal latent %.0f Btu/h would not cover the %.0f Btu/h latent load at an assumed SHR of %.2f.",
-                                    tons, latent, load.coolingLatentBtuh, sensibleHeatRatio))
+            if latent < load.coolingLatentBtuh * floor {
+                notes.append(String(format: "%.1f ton: nominal latent %.0f Btu/h is below %.0f%% of the %.0f Btu/h latent load at an assumed SHR of %.2f.",
+                                    tons, latent, floor * 100, load.coolingLatentBtuh, sensibleHeatRatio))
                 continue
             }
 

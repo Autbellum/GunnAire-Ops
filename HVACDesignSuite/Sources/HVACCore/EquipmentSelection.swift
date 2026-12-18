@@ -119,14 +119,24 @@ public enum EquipmentSelector {
         // MARK: Sensible capacity, checked independently.
         let sensibleRatio = load.coolingSensibleBtuh > 0
             ? equipment.sensibleCoolingCapacityBtuh / load.coolingSensibleBtuh : nil
-        if equipment.sensibleCoolingCapacityBtuh < load.coolingSensibleBtuh {
+        // Sensible and latent share the total window's floor, so the same minimum applies
+        // to each part as to the whole.
+        if equipment.sensibleCoolingCapacityBtuh < load.coolingSensibleBtuh * limits.coolingMinimumFraction {
             checks.append(SelectionCheck(
                 name: "Sensible capacity",
                 status: .fail,
-                detail: String(format: "Sensible capacity %.0f Btu/h does not cover the %.0f Btu/h sensible load — short by %.0f Btu/h. Temperature setpoint will not be held.",
-                               equipment.sensibleCoolingCapacityBtuh, load.coolingSensibleBtuh,
-                               load.coolingSensibleBtuh - equipment.sensibleCoolingCapacityBtuh),
+                detail: String(format: "Sensible capacity %.0f Btu/h is below %.0f%% of the %.0f Btu/h sensible load — short by %.0f Btu/h. Temperature setpoint will not be held.",
+                               equipment.sensibleCoolingCapacityBtuh, lowerPercent, load.coolingSensibleBtuh,
+                               load.coolingSensibleBtuh * limits.coolingMinimumFraction - equipment.sensibleCoolingCapacityBtuh),
                 reference: "Manual S — sensible capacity must be met independently"))
+        } else if equipment.sensibleCoolingCapacityBtuh < load.coolingSensibleBtuh {
+            checks.append(SelectionCheck(
+                name: "Sensible capacity",
+                status: .pass,
+                detail: String(format: "%.0f Btu/h is %.0f%% of the %.0f Btu/h sensible load, within the %.0f%% minimum.",
+                               equipment.sensibleCoolingCapacityBtuh, (sensibleRatio ?? 0) * 100,
+                               load.coolingSensibleBtuh, lowerPercent),
+                reference: "Manual S — sensible capacity"))
         } else {
             checks.append(SelectionCheck(
                 name: "Sensible capacity",
@@ -139,14 +149,22 @@ public enum EquipmentSelector {
         // MARK: Latent capacity, checked independently.
         let latentRatio = load.coolingLatentBtuh > 0
             ? equipment.latentCoolingCapacityBtuh / load.coolingLatentBtuh : nil
-        if equipment.latentCoolingCapacityBtuh < load.coolingLatentBtuh {
+        if equipment.latentCoolingCapacityBtuh < load.coolingLatentBtuh * limits.coolingMinimumFraction {
             checks.append(SelectionCheck(
                 name: "Latent capacity",
                 status: .fail,
-                detail: String(format: "Latent capacity %.0f Btu/h does not cover the %.0f Btu/h latent load — short by %.0f Btu/h. The space will hold temperature and stay humid.",
-                               equipment.latentCoolingCapacityBtuh, load.coolingLatentBtuh,
-                               load.coolingLatentBtuh - equipment.latentCoolingCapacityBtuh),
+                detail: String(format: "Latent capacity %.0f Btu/h is below %.0f%% of the %.0f Btu/h latent load — short by %.0f Btu/h. The space will hold temperature and stay humid.",
+                               equipment.latentCoolingCapacityBtuh, lowerPercent, load.coolingLatentBtuh,
+                               load.coolingLatentBtuh * limits.coolingMinimumFraction - equipment.latentCoolingCapacityBtuh),
                 reference: "Manual S — latent capacity must be met independently"))
+        } else if equipment.latentCoolingCapacityBtuh < load.coolingLatentBtuh {
+            checks.append(SelectionCheck(
+                name: "Latent capacity",
+                status: .pass,
+                detail: String(format: "%.0f Btu/h is %.0f%% of the %.0f Btu/h latent load, within the %.0f%% minimum.",
+                               equipment.latentCoolingCapacityBtuh, (latentRatio ?? 0) * 100,
+                               load.coolingLatentBtuh, lowerPercent),
+                reference: "Manual S — latent capacity"))
         } else {
             checks.append(SelectionCheck(
                 name: "Latent capacity",

@@ -76,6 +76,16 @@ final class EquipmentCatalogTests: XCTestCase {
         XCTAssertTrue(result.candidates.allSatisfy { $0.brand == .lennox })
     }
 
+    /// 2.0 ton is 96% of a 25,000 Btu/h load. With the 95% floor applying to the total and
+    /// to each of sensible and latent, it is offered.
+    func testNinetySixPercentNominalSizeIsOffered() {
+        let result = EquipmentCatalog.recommend(
+            load: load(total: 25_000, sensible: 18_750, heating: 40_000))
+        XCTAssertEqual(result.status, .passed)
+        XCTAssertTrue(Set(result.candidates.map(\.nominalTons)).contains(2.0),
+                      "2.0 ton is 96% of the load, inside the 95% floor")
+    }
+
     func testLoadTooLargeForStockIsReportedUndersized() {
         let result = EquipmentCatalog.recommend(
             load: load(total: 90_000, sensible: 68_000, heating: 120_000))
