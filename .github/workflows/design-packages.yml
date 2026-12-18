@@ -1,0 +1,52 @@
+name: Design packages
+
+on:
+  pull_request:
+    paths:
+      - 'LoadSight/**'
+      - 'HVACDesignSuite/**'
+      - '.github/workflows/design-packages.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'LoadSight/**'
+      - 'HVACDesignSuite/**'
+      - '.github/workflows/design-packages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: design-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift-test:
+    name: ${{ matrix.package }} swift test
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [LoadSight, HVACDesignSuite]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: swift --version
+      - name: Build every target
+        run: swift build --build-tests
+      - name: Run the package tests
+        run: swift test --skip-build 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+      - name: Fail if no tests ran
+        run: |
+          grep -E "Executed [1-9][0-9]* tests?, with 0 failures" "$RUNNER_TEMP/swift-test.log" \
+            || grep -E "Test run with [1-9][0-9]* tests? .*passed" "$RUNNER_TEMP/swift-test.log"
