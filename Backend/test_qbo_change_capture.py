@@ -448,11 +448,18 @@ class ChangeCaptureServiceTests(unittest.TestCase):
         self.assertEqual(capture.timestamp(self.calls[-1][2]), self.now - capture.OVERLAP)
         self.assertEqual(self.rows("qbo_capture_cursors")[0]["webhook_position"], 0)
 
-    def test_old_backlog_needs_recovery_not_silent_window_clipping(self):
+    def test_old_backlog_recovers_with_a_complete_census_not_silent_window_clipping(self):
         self.insert_event("too-old", when=self.now - timedelta(days=31))
-        self.assert_code("history_gap", self.run_capture)
-        self.assertFalse(self.calls)
-        self.assertEqual(self.rows("qbo_capture_cursors")[0]["webhook_position"], 0)
+        self.changes = []
+        result = self.run_capture()
+        # A complete census replaces the expired look-back; CDC is never asked
+        # for more than its 30-day window.
+        self.assertEqual(self.calls[0], ("census", "Item"))
+        self.assertEqual(capture.timestamp(self.calls[1][2]), self.now - capture.OVERLAP)
+        self.assertEqual(self.rows("qbo_capture_batches")[0]["mode"], "recovery")
+        self.assertIsNone(result["issueCode"])
+        # The census is newer than the notification, so the notification is covered.
+        self.assertGreater(self.rows("qbo_capture_cursors")[0]["webhook_position"], 0)
 
     def test_missing_record_keeps_original_event_pending_and_rewinds_again(self):
         old = self.now - timedelta(days=2)
@@ -550,9 +557,176 @@ class ChangeCaptureServiceTests(unittest.TestCase):
         # Keep a current fixture session to isolate the CDC-window boundary.
         with backend.db() as connection:
             connection.execute("UPDATE auth_sessions SET expires_at=?", (capture.stamp(self.now + timedelta(days=1)),))
-        self.assert_code("history_gap", self.run_capture)
+        # Still throttled: the recovery census runs, but nothing is committed.
+        self.calls.clear()
+        self.assert_code("provider_throttled", self.run_capture)
+        self.assertEqual(self.calls[0], ("census", "Item"))
         self.assertEqual(self.rows("qbo_capture_cursors")[0]["captured_through"], through)
         self.assertEqual(len(self.rows("qbo_capture_versions")), count)
+        self.assertIsNone(self.rows("qbo_capture_cursors")[0]["recovery_revision"])
+
+    def age_beyond_cdc_window(self, days=45):
+        self.now += timedelta(days=days)
+        with backend.db() as connection:
+            connection.execute("UPDATE auth_sessions SET expires_at=?", (capture.stamp(self.now + timedelta(days=1)),))
+        self.service = self.new_service()
+        self.calls.clear()
+
+    def full_projection(self, entity="Item"):
+        """Read every page the way the native client does and return the
+        latest version per record plus the first page's metadata."""
+        first = self.service.read(self.admin, self.payload(entityType=entity))
+        page, versions = first, list(first["versions"])
+        while page["nextAfterSequence"] is not None:
+            page = self.service.read(self.admin, self.payload(entityType=entity), after=page["nextAfterSequence"],
+                                     through=first["throughSequence"], expected_revision=first["revision"])
+            versions += page["versions"]
+        self.assertEqual(len(versions), first["versionCount"])
+        self.assertEqual(versions[-1]["sequence"] if versions else 0, first["throughSequence"])
+        latest = {}
+        for version in versions:
+            if version["entityID"] not in latest or version["updatedAt"] > latest[version["entityID"]]["updatedAt"]:
+                latest[version["entityID"]] = version
+        return first, latest
+
+    def establish_baseline(self):
+        self.census = [record("1", when=self.now - timedelta(days=60), Name="kept", SyncToken="1"),
+                       record("2", when=self.now - timedelta(days=60), Name="removed during gap", SyncToken="1")]
+        self.changes = []
+        self.run_capture()
+        self.now += timedelta(minutes=3)
+        result = self.run_capture()
+        self.assertIsNotNone(result["baselineAt"])
+        self.assertIsNone(result["issueCode"])
+        return result
+
+    def test_expired_cursor_recovers_with_census_and_stops_projecting_records_removed_during_the_gap(self):
+        before = self.establish_baseline()
+        stored = len(self.rows("qbo_capture_versions"))
+        self.age_beyond_cdc_window()
+        # During the gap, record 1 changed, record 2 was deleted (its CDC
+        # tombstone expired), and record 3 was created.
+        self.census = [record("1", when=self.now - timedelta(days=10), Name="kept, edited", SyncToken="2"),
+                       record("3", when=self.now - timedelta(days=5), Name="created during gap", SyncToken="0")]
+        result = self.run_capture()
+        self.assertEqual([call[0] for call in self.calls], ["census", "changes"])
+        self.assertEqual(capture.timestamp(self.calls[1][2]), self.now - capture.OVERLAP)
+        self.assertIsNone(result["issueCode"])
+        self.assertIsNotNone(result["baselineAt"])
+        self.assertNotEqual(result["baselineAt"], before["baselineAt"])
+        self.assertEqual(result["capturedThrough"], capture.stamp(self.now))
+        self.assertEqual(self.rows("qbo_capture_batches")[-1]["mode"], "recovery")
+        # Nothing stored is removed; the old version of record 2 is kept.
+        self.assertEqual(len(self.rows("qbo_capture_versions")), stored + 2)
+        first, latest = self.full_projection()
+        self.assertEqual(sorted(latest), ["1", "3"])
+        self.assertEqual(latest["1"]["record"]["Name"], "kept, edited")
+        self.assertTrue(all(value["status"] == "present" for value in latest.values()))
+        # The next ordinary capture is incremental again and keeps the projection.
+        self.now += timedelta(minutes=3)
+        self.calls.clear()
+        self.changes = [record("4", when=self.now, Name="new after recovery", SyncToken="0")]
+        later = self.run_capture()
+        self.assertEqual([call[0] for call in self.calls], ["changes"])
+        self.assertIsNone(later["issueCode"])
+        self.assertEqual(sorted(self.full_projection()[1]), ["1", "3", "4"])
+
+    def test_recovery_hides_old_tombstones_absent_from_the_census_but_not_new_deletions(self):
+        self.establish_baseline()
+        self.now += timedelta(minutes=3)
+        self.changes = [record("2", when=self.now, deleted=True)]
+        self.run_capture()
+        self.assertEqual(self.full_projection()[1]["2"]["status"], "deleted")
+        self.age_beyond_cdc_window()
+        self.census = [record("1", when=self.now - timedelta(days=60), Name="kept", SyncToken="1")]
+        self.changes = []
+        self.run_capture()
+        self.assertEqual(sorted(self.full_projection()[1]), ["1"])
+        # A deletion after the recovery census is still reported for review.
+        self.now += timedelta(minutes=3)
+        self.changes = [record("1", when=self.now, deleted=True)]
+        self.run_capture()
+        self.assertEqual(self.full_projection()[1]["1"]["status"], "deleted")
+
+    def test_unstable_recovery_census_resets_baseline_and_repeats_until_quiet(self):
+        self.establish_baseline()
+        self.age_beyond_cdc_window()
+        self.census = [record("1", when=self.now - timedelta(days=60), Name="kept", SyncToken="1")]
+        # A record changed while the census was read: the baseline cannot be trusted yet.
+        self.changes = [record("1", when=self.now, Name="changed during census", SyncToken="2")]
+        first = self.run_capture()
+        self.assertIsNone(first["baselineAt"])
+        self.assertEqual(first["issueCode"], "baseline_changed")
+        self.assertEqual(sorted(self.full_projection()[1]), ["1"])
+        self.now += timedelta(minutes=3)
+        self.calls.clear()
+        self.census = [record("1", when=self.now - timedelta(minutes=3), Name="changed during census", SyncToken="2"),
+                       record("5", when=self.now - timedelta(minutes=10), Name="added", SyncToken="0")]
+        self.changes = []
+        second = self.run_capture()
+        self.assertEqual([call[0] for call in self.calls], ["census", "changes"])
+        self.assertIsNotNone(second["baselineAt"])
+        self.assertIsNone(second["issueCode"])
+        self.assertEqual(self.rows("qbo_capture_batches")[-1]["mode"], "baseline")
+        self.assertEqual(self.rows("qbo_capture_cursors")[0]["recovery_revision"], second["revision"])
+        self.assertEqual(sorted(self.full_projection()[1]), ["1", "5"])
+
+    def test_recovered_history_pages_keep_native_count_and_sequence_contract(self):
+        self.census = [record(str(index), when=self.now - timedelta(days=60), SyncToken="1") for index in range(120)]
+        self.changes = []
+        self.run_capture()
+        self.now += timedelta(minutes=3)
+        self.run_capture()
+        # Interleave another collection so sequence numbers have gaps.
+        self.run_capture(entityType="Invoice")
+        self.age_beyond_cdc_window()
+        self.census = [record(str(index), when=self.now - timedelta(days=1), SyncToken="2")
+                       for index in range(0, 120, 2)]
+        result = self.run_capture()
+        self.assertIsNone(result["issueCode"])
+        first, latest = self.full_projection()
+        self.assertEqual(sorted(latest, key=int), [str(index) for index in range(0, 120, 2)])
+        self.assertEqual(first["versionCount"], 120)
+        # An empty final verification page is still accepted at the pinned watermark.
+        final = self.service.read(self.admin, self.payload(), after=first["throughSequence"],
+                                  through=first["throughSequence"], expected_revision=first["revision"])
+        self.assertEqual(final["versions"], [])
+        # Collections that never needed recovery read exactly as before.
+        self.assertIsNone(self.rows("qbo_capture_cursors")[1]["recovery_revision"])
+
+    def test_old_notification_for_a_record_removed_during_the_gap_does_not_block_recovery(self):
+        self.establish_baseline()
+        self.age_beyond_cdc_window()
+        self.insert_event("old-delete", when=self.now - timedelta(days=40))
+        with backend.db() as connection:
+            connection.execute("UPDATE qbo_webhook_events SET operation='deleted', entity_id='2'")
+        self.census = [record("1", when=self.now - timedelta(days=60), Name="kept", SyncToken="1")]
+        result = self.run_capture()
+        self.assertIsNone(result["issueCode"])
+        self.assertGreater(self.rows("qbo_capture_cursors")[0]["webhook_position"], 0)
+        # A recent notification is still checked against actual evidence.
+        self.now += timedelta(minutes=3)
+        self.insert_event("recent-missing", when=self.now - timedelta(minutes=1))
+        self.changes = []
+        self.assertEqual(self.run_capture()["issueCode"], "event_record_missing")
+
+    def test_recovery_columns_are_added_to_an_existing_cursor_table(self):
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("""CREATE TABLE qbo_capture_cursors (
+                company_id TEXT NOT NULL, realm_id TEXT NOT NULL, environment TEXT NOT NULL,
+                entity_type TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+                webhook_position INTEGER NOT NULL DEFAULT 0,
+                captured_through TEXT, baseline_at TEXT, issue_code TEXT,
+                grant_fingerprint TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY(company_id,realm_id,environment,entity_type))""")
+            connection.execute("INSERT INTO qbo_capture_cursors VALUES ('c','r','production','Item',7,0,'t','b',NULL,'g','u')")
+            capture.initialize_schema(connection)
+            capture.initialize_schema(connection)
+            row = connection.execute("SELECT revision,recovery_revision,recovery_barrier FROM qbo_capture_cursors").fetchone()
+            self.assertEqual(row, (7, None, None))
+        finally:
+            connection.close()
 
     def test_failed_encryption_or_commit_rolls_back_history_and_cursor_together(self):
         self.service.encrypt = mock.Mock(side_effect=RuntimeError("fixture storage"))

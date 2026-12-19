@@ -64,13 +64,28 @@ CREATE TABLE IF NOT EXISTS qbo_capture_batches (
  completed_at TEXT NOT NULL,
  UNIQUE(company_id,realm_id,environment,entity_type,revision)
 );
+CREATE TABLE IF NOT EXISTS qbo_capture_census_members (
+ company_id TEXT NOT NULL, realm_id TEXT NOT NULL, environment TEXT NOT NULL,
+ entity_type TEXT NOT NULL, revision INTEGER NOT NULL, entity_id TEXT NOT NULL,
+ PRIMARY KEY(company_id,realm_id,environment,entity_type,revision,entity_id)
+);
 """
+
+
+# Additive cursor columns for history-gap recovery. Existing rows keep NULL,
+# which means "never recovered": their history reads exactly as before.
+RECOVERY_COLUMNS = (("recovery_revision", "INTEGER"), ("recovery_barrier", "TEXT"))
+CDC_WINDOW = timedelta(days=30)
 
 
 def initialize_schema(connection):
     for statement in SCHEMA.split(";"):
         if statement.strip():
             connection.execute(statement)
+    present = {row[1] for row in connection.execute("PRAGMA table_info(qbo_capture_cursors)")}
+    for column, definition in RECOVERY_COLUMNS:
+        if column not in present:
+            connection.execute(f"ALTER TABLE qbo_capture_cursors ADD COLUMN {column} {definition}")
 
 
 def timestamp(value):
@@ -413,10 +428,17 @@ class ChangeCapture:
         since = timestamp(original["captured_through"]) - OVERLAP if original["captured_through"] else started - OVERLAP
         if event_since is not None:
             since = min(since, event_since - OVERLAP)
-        bootstrap = original["baseline_at"] is None
+        # CDC only looks back 30 days. When the saved cursor (or an older
+        # notification) is beyond that window, CDC cannot prove what changed,
+        # so recover with a complete census instead: it reads every current
+        # record, including inactive list records. The census is a later,
+        # complete snapshot, so it supersedes notifications that occurred
+        # before it started, and records missing from it (deleted during the
+        # gap) stop being projected. History rows are never removed.
+        recovery = since < started - CDC_WINDOW
+        recovering = recovery or original.get("recovery_revision") is not None
+        bootstrap = original["baseline_at"] is None or recovery
         try:
-            if since < started - timedelta(days=30):
-                raise failure("history_gap", "This accounting collection has an older synchronization gap. Recover it before advancing the saved cursor.")
             if since > started:
                 raise failure("clock_review", "Review the capture clock before replacing the saved accounting cursor.")
             # Encryptability is checked before any provider read or token refresh.
@@ -424,8 +446,8 @@ class ChangeCapture:
             census = provider.census(intent["entity_type"]) if bootstrap else []
             census_barrier = getattr(provider, "census_started_at", None) or started
             if bootstrap:
-                since = min(since, census_barrier - OVERLAP)
-                if since < self.now() - timedelta(days=30):
+                since = census_barrier - OVERLAP if recovery else min(since, census_barrier - OVERLAP)
+                if since < self.now() - CDC_WINDOW:
                     raise failure("history_gap", "The initial collection took too long for complete change recovery.")
             changes, response_time = provider.changes(intent["entity_type"], stamp(since))
             through = min(started, response_time)
@@ -437,6 +459,7 @@ class ChangeCapture:
             # CDC proves a quiet, complete enumeration interval.
             stable_baseline = not bootstrap or (response_time >= census_barrier and all(
                 timestamp(value["MetaData"]["LastUpdatedTime"]) < census_barrier - OVERLAP for value in changes))
+            members = sorted({record_evidence(value, tombstone_allowed=False)[0] for value in census}) if bootstrap and recovering else None
             encrypted = []
             for value in census + changes:
                 identifier, updated, status, raw = record_evidence(value, tombstone_allowed=True)
@@ -456,22 +479,38 @@ class ChangeCapture:
                         VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                         (*scope(intent), intent["entity_type"], identifier, updated, status, digest, ciphertext, stamp(started))).rowcount
                 missing_event_record = False
+                superseded_before = census_barrier - OVERLAP if bootstrap and recovering else None
                 for event in original_events:
-                    if not self.event_has_version(connection, intent, event):
+                    covered = superseded_before is not None and timestamp(event["occurred_at"]) < superseded_before
+                    if not covered and not self.event_has_version(connection, intent, event):
                         missing_event_record = True
                         break
                     event_position = event["position"]
                 revision = original["revision"] + 1
+                baseline = stamp(census_barrier) if stable_baseline else None
                 connection.execute("""UPDATE qbo_capture_cursors SET revision=?, captured_through=?,webhook_position=?,
-                    baseline_at=COALESCE(baseline_at,?),issue_code=?,grant_fingerprint=?,updated_at=?
+                    baseline_at=CASE WHEN ? THEN ? ELSE COALESCE(baseline_at,?) END,issue_code=?,grant_fingerprint=?,updated_at=?
                     WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=?""",
-                    (revision, stamp(through), event_position, stamp(census_barrier) if stable_baseline else None,
+                    (revision, stamp(through), event_position, int(recovery), baseline, baseline,
                      "event_record_missing" if missing_event_record else (None if stable_baseline else "baseline_changed"),
                      intent["grant_fingerprint"], stamp(self.now()),
                      *scope(intent), intent["entity_type"]))
+                if members is not None:
+                    # The newest recovery census defines which earlier records
+                    # are still current. Only its membership is kept.
+                    connection.execute("""DELETE FROM qbo_capture_census_members
+                        WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=?""",
+                        (*scope(intent), intent["entity_type"]))
+                    connection.executemany("""INSERT INTO qbo_capture_census_members
+                        (company_id,realm_id,environment,entity_type,revision,entity_id) VALUES (?,?,?,?,?,?)""",
+                        [(*scope(intent), intent["entity_type"], revision, member) for member in members])
+                    connection.execute("""UPDATE qbo_capture_cursors SET recovery_revision=?,recovery_barrier=?
+                        WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=?""",
+                        (revision, stamp(census_barrier - OVERLAP), *scope(intent), intent["entity_type"]))
                 identifier = str(uuid.uuid4())
                 connection.execute("INSERT INTO qbo_capture_batches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (identifier, *scope(intent), intent["entity_type"], revision, "baseline" if bootstrap else "incremental",
+                    (identifier, *scope(intent), intent["entity_type"], revision,
+                     "recovery" if recovery else ("baseline" if bootstrap else "incremental"),
                      stamp(since), stamp(through), len(census), len(changes), inserted, stamp(self.now())))
                 self.audit(actor["email"], "capture", "qbo-change-batch", identifier, connection=connection)
             # A status response is scoped/re-authorized again after the save.
@@ -508,19 +547,28 @@ class ChangeCapture:
                 WHERE realm_id=? AND REPLACE(entity_type,'-','')=? AND
                 (company_id IS NULL OR environment IS NULL)""",
                 (intent["realm_id"], intent["entity_type"].lower())).fetchone()[0]
+            # After a history-gap recovery, project only records present in the
+            # newest recovery census plus anything that changed after it began.
+            # A record absent from that complete census was removed during the
+            # gap; its older versions stay stored but are no longer current.
+            current, current_args = "", ()
+            if cursor is not None and cursor["recovery_revision"] is not None:
+                current = """ AND (provider_updated_at>=? OR entity_id IN (SELECT entity_id FROM qbo_capture_census_members
+                    WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=? AND revision=?))"""
+                current_args = (cursor["recovery_barrier"], *scope(intent), intent["entity_type"], cursor["recovery_revision"])
             maximum = connection.execute("""SELECT COALESCE(MAX(sequence),0) FROM qbo_capture_versions
-                WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=?""",
-                (*scope(intent), intent["entity_type"])).fetchone()[0]
+                WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=?""" + current,
+                (*scope(intent), intent["entity_type"], *current_args)).fetchone()[0]
             if through is None:
                 through = maximum
             if through > maximum or after > through:
                 raise failure("invalid_cursor", "The saved history page is not available for this company.", 400)
             version_count = connection.execute("""SELECT COUNT(*) FROM qbo_capture_versions
-                WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=? AND sequence<=?""",
-                (*scope(intent), intent["entity_type"], through)).fetchone()[0]
+                WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=? AND sequence<=?""" + current,
+                (*scope(intent), intent["entity_type"], through, *current_args)).fetchone()[0]
             rows = connection.execute("""SELECT sequence,entity_id,provider_updated_at,provider_status,payload_hash FROM qbo_capture_versions
-                WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=? AND sequence>? AND sequence<=?
-                ORDER BY sequence LIMIT 51""", (*scope(intent), intent["entity_type"], after, through)).fetchall()
+                WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=? AND sequence>? AND sequence<=?""" + current + """
+                ORDER BY sequence LIMIT 51""", (*scope(intent), intent["entity_type"], after, through, *current_args)).fetchall()
             versions, response_bytes = [], 0
             for row in rows[:50]:
                 try:
@@ -558,7 +606,8 @@ class ChangeCapture:
             self.authorize(connection, session_id, intent)
             if expected_revision is not None:
                 current = self.cursor(connection, intent)
-                keys = ("revision", "captured_through", "baseline_at", "issue_code", "grant_fingerprint")
+                keys = ("revision", "captured_through", "baseline_at", "issue_code", "grant_fingerprint",
+                        "recovery_revision", "recovery_barrier")
                 if any((current[key] if current else None) != (cursor[key] if cursor else None) for key in keys):
                     raise failure("capture_superseded", "The saved history changed during verification. Refresh before applying it.")
         return {**payload, "connectionRevision": intent["grant_fingerprint"],
