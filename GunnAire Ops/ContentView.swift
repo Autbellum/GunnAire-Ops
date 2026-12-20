@@ -1824,6 +1824,10 @@ GunnAire
         }
 
         jobActionStatus = "En Route recorded with an approximate \(submission.arrivalEstimate.rawValue)-minute arrival estimate."
+        JobDriveLiveActivity.start(
+            for: call,
+            expectedArrival: submission.arrivalEstimate.expectedArrival(from: markedAt)
+        )
 
         guard submission.customerUpdateChannel != .none else { return }
         Task { @MainActor in

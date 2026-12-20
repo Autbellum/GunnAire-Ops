@@ -11,6 +11,7 @@
 		3F4B8A222FAD000100000001 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F4B8A212FAD000100000001 /* AppIntents.framework */; };
 		3F4B8A232FAD000100000001 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F4B8A212FAD000100000001 /* AppIntents.framework */; };
 		F0A110AD5100000000000001 /* LoadSightUI in Frameworks */ = {isa = PBXBuildFile; productRef = F0A110AD5100000000000002 /* LoadSightUI */; };
+		CA4D0001000000000000A00D /* GunnAire Ops Widgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CA4D0001000000000000A001 /* GunnAire Ops Widgets.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -28,7 +29,28 @@
 			remoteGlobalIDString = 642980E52F4CAB5900A62E15;
 			remoteInfo = "GunnAire Ops";
 		};
+		CA4D0001000000000000A00E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 642980DE2F4CAB5900A62E15 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CA4D0001000000000000A005;
+			remoteInfo = "GunnAire Ops Widgets";
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		CA4D0001000000000000A00C /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				CA4D0001000000000000A00D /* GunnAire Ops Widgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		3F4B8A102FAD000100000001 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
@@ -38,6 +60,7 @@
 		642980F52F4CAB5A00A62E15 /* GunnAire OpsTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "GunnAire OpsTests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
 		642980FF2F4CAB5A00A62E15 /* GunnAire OpsUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "GunnAire OpsUITests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
 		6429812A2F4CB15C00A62E15 /* .gitignore */ = {isa = PBXFileReference; lastKnownFileType = text; path = .gitignore; sourceTree = "<group>"; };
+		CA4D0001000000000000A001 /* GunnAire Ops Widgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "GunnAire Ops Widgets.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -47,6 +70,20 @@
 				Info.plist,
 			);
 			target = 642980E52F4CAB5900A62E15 /* GunnAire Ops */;
+		};
+		CA4D0001000000000000A003 /* Exceptions for "GunnAire Ops Widgets" folder in "GunnAire Ops" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				JobDriveActivityAttributes.swift,
+			);
+			target = 642980E52F4CAB5900A62E15 /* GunnAire Ops */;
+		};
+		CA4D0001000000000000A004 /* Exceptions for "GunnAire Ops Widgets" folder in "GunnAire Ops Widgets" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = CA4D0001000000000000A005 /* GunnAire Ops Widgets */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
@@ -67,6 +104,15 @@
 		642981022F4CAB5A00A62E15 /* GunnAire OpsUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = "GunnAire OpsUITests";
+			sourceTree = "<group>";
+		};
+		CA4D0001000000000000A002 /* GunnAire Ops Widgets */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				CA4D0001000000000000A003 /* Exceptions for "GunnAire Ops Widgets" folder in "GunnAire Ops" target */,
+				CA4D0001000000000000A004 /* Exceptions for "GunnAire Ops Widgets" folder in "GunnAire Ops Widgets" target */,
+			);
+			path = "GunnAire Ops Widgets";
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -97,6 +143,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		CA4D0001000000000000A007 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -124,6 +177,7 @@
 				642980E82F4CAB5900A62E15 /* GunnAire Ops */,
 				642980F82F4CAB5A00A62E15 /* GunnAire OpsTests */,
 				642981022F4CAB5A00A62E15 /* GunnAire OpsUITests */,
+				CA4D0001000000000000A002 /* GunnAire Ops Widgets */,
 				3F4B8A122FAD000100000001 /* Config */,
 				642980E72F4CAB5900A62E15 /* Products */,
 				4226A7412FABAAB90087A3F8 /* Recovered References */,
@@ -136,6 +190,7 @@
 				642980E62F4CAB5900A62E15 /* GunnAire Ops.app */,
 				642980F52F4CAB5A00A62E15 /* GunnAire OpsTests.xctest */,
 				642980FF2F4CAB5A00A62E15 /* GunnAire OpsUITests.xctest */,
+				CA4D0001000000000000A001 /* GunnAire Ops Widgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -150,10 +205,12 @@
 				642980E22F4CAB5900A62E15 /* Sources */,
 				642980E32F4CAB5900A62E15 /* Frameworks */,
 				642980E42F4CAB5900A62E15 /* Resources */,
+				CA4D0001000000000000A00C /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				CA4D0001000000000000A00F /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				642980E82F4CAB5900A62E15 /* GunnAire Ops */,
@@ -212,6 +269,28 @@
 			productReference = 642980FF2F4CAB5A00A62E15 /* GunnAire OpsUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		CA4D0001000000000000A005 /* GunnAire Ops Widgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CA4D0001000000000000A009 /* Build configuration list for PBXNativeTarget "GunnAire Ops Widgets" */;
+			buildPhases = (
+				CA4D0001000000000000A006 /* Sources */,
+				CA4D0001000000000000A007 /* Frameworks */,
+				CA4D0001000000000000A008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				CA4D0001000000000000A002 /* GunnAire Ops Widgets */,
+			);
+			name = "GunnAire Ops Widgets";
+			packageProductDependencies = (
+			);
+			productName = "GunnAire Ops Widgets";
+			productReference = CA4D0001000000000000A001 /* GunnAire Ops Widgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -241,6 +320,9 @@
 						CreatedOnToolsVersion = 26.2;
 						TestTargetID = 642980E52F4CAB5900A62E15;
 					};
+					CA4D0001000000000000A005 = {
+						CreatedOnToolsVersion = 26.6;
+					};
 				};
 			};
 			buildConfigurationList = 642980E12F4CAB5900A62E15 /* Build configuration list for PBXProject "GunnAire Ops" */;
@@ -263,6 +345,7 @@
 				642980E52F4CAB5900A62E15 /* GunnAire Ops */,
 				642980F42F4CAB5A00A62E15 /* GunnAire OpsTests */,
 				642980FE2F4CAB5A00A62E15 /* GunnAire OpsUITests */,
+				CA4D0001000000000000A005 /* GunnAire Ops Widgets */,
 			);
 		};
 /* End PBXProject section */
@@ -283,6 +366,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		642980FD2F4CAB5A00A62E15 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA4D0001000000000000A008 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -313,6 +403,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		CA4D0001000000000000A006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -325,6 +422,12 @@
 			isa = PBXTargetDependency;
 			target = 642980E52F4CAB5900A62E15 /* GunnAire Ops */;
 			targetProxy = 642981002F4CAB5A00A62E15 /* PBXContainerItemProxy */;
+		};
+		CA4D0001000000000000A00F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			platformFilter = ios;
+			target = CA4D0001000000000000A005 /* GunnAire Ops Widgets */;
+			targetProxy = CA4D0001000000000000A00E /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -601,6 +704,72 @@
 			};
 			name = Release;
 		};
+		CA4D0001000000000000A00A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2026101101;
+				DEVELOPMENT_TEAM = 7C4B3RR7RD;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "GunnAire Ops Widgets/Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "GunnAire Ops Widgets";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.gunnaire.businesssuite.JobDriveWidgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		CA4D0001000000000000A00B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2026101101;
+				DEVELOPMENT_TEAM = 7C4B3RR7RD;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "GunnAire Ops Widgets/Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "GunnAire Ops Widgets";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.gunnaire.businesssuite.JobDriveWidgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -636,6 +805,15 @@
 			buildConfigurations = (
 				642981102F4CAB5A00A62E15 /* Debug */,
 				642981112F4CAB5A00A62E15 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CA4D0001000000000000A009 /* Build configuration list for PBXNativeTarget "GunnAire Ops Widgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CA4D0001000000000000A00A /* Debug */,
+				CA4D0001000000000000A00B /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
