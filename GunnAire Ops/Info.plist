@@ -50,6 +50,8 @@
 	<string>$(GUNNAIRE_BACKEND_AUTH_MODE)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.business</string>
 	<key>ITSAppUsesNonExemptEncryption</key>

@@ -82,6 +82,7 @@ struct GunnAire_OpsApp: App {
                     .modelContainer(sharedModelContainer)
                     .environmentObject(cloudKitEventMonitor)
                     .environmentObject(cloudKitEventMonitor.attention)
+                    .jobDriveLiveActivitySync(container: sharedModelContainer)
             case .failed(let message):
                 StartupFailureView(message: message)
             case .requiresAuthorization:
