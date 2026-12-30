@@ -62,7 +62,7 @@ final class GunnAire_OpsUITests: XCTestCase {
         return calendar.date(byAdding: .day, value: -offsetFromMonday, to: day) ?? day
     }
 
-    private func waitForHittable(_ element: XCUIElement, timeout: TimeInterval = 3) -> Bool {
+    private func waitForHittable(_ element: XCUIElement, timeout: TimeInterval = 10) -> Bool {
         let hittable = XCTNSPredicateExpectation(
             // Keyboard accessory windows can briefly report an infinite,
             // zero-sized frame while appearing. Querying isHittable then makes
@@ -73,6 +73,21 @@ final class GunnAire_OpsUITests: XCTestCase {
                 guard frame.origin.x.isFinite, frame.origin.y.isFinite,
                       frame.width.isFinite, frame.height.isFinite,
                       frame.width > 0, frame.height > 0 else { return false }
+                // Right after a rotation (and at the largest accessibility text
+                // sizes) a control can hold a finite frame that is still outside
+                // the window. Asking isHittable then throws "Activation point
+                // invalid" and ends the test instead of waiting. Keep polling
+                // until the centre is inside the window; a control that never
+                // returns still fails this bounded wait.
+                let app = XCUIApplication()
+                guard app.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return false }
+                // While the keyboard animates in, a control that will sit above
+                // it can still overlap its frame; XCTest then finds no hit point.
+                let keyboard = app.keyboards.firstMatch
+                if keyboard.exists, keyboard.frame.intersects(frame) { return false }
+                // A failed XCTest query must remain a real failure. Expected-
+                // failure masking can terminate a test with continueAfterFailure
+                // disabled while reporting a pass before later assertions run.
                 return element.isHittable
             },
             object: element
@@ -192,7 +207,13 @@ final class GunnAire_OpsUITests: XCTestCase {
 
     private func replaceText(in field: XCUIElement, with replacement: String) {
         field.tap()
-        field.typeKey("a", modifierFlags: .command)
+        // Empty SwiftUI fields expose their placeholder as the value. There
+        // is nothing to select there, so keep ordinary text entry in one
+        // keyboard mode instead of synthesizing an unnecessary hardware key.
+        let priorValue = field.value as? String ?? ""
+        if !priorValue.isEmpty && priorValue != field.placeholderValue {
+            field.typeKey("a", modifierFlags: .command)
+        }
         field.typeText(replacement)
 
         guard (field.value as? String) != replacement else { return }
@@ -205,6 +226,59 @@ final class GunnAire_OpsUITests: XCTestCase {
             )
         )
         field.typeText(replacement)
+    }
+
+    @MainActor
+    private func replaceInventoryQuantityText(
+        _ app: XCUIApplication,
+        _ field: XCUIElement,
+        in form: XCUIElement,
+        with replacement: String,
+        alreadyFocused: Bool = false,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        guard field.exists, field.isEnabled else {
+            retainNavigationFailure(app, name: "Inventory quantity input is unavailable")
+            XCTFail("Inventory quantity must exist and accept input.", file: file, line: line)
+            return
+        }
+        if !alreadyFocused {
+            // Sequential replacements retain the insertion point proved by
+            // exact text entry, including when validation changes row layout.
+            if !waitForHittable(field, timeout: 1) {
+                for _ in 0..<4 where !field.isHittable { form.swipeUp() }
+            }
+            guard waitForHittable(field) else {
+                retainNavigationFailure(app, name: "Inventory quantity could not be revealed")
+                XCTFail("Inventory quantity must remain reachable after validation.", file: file, line: line)
+                return
+            }
+            field.tap()
+        }
+        let priorValue = field.value as? String ?? ""
+        if !priorValue.isEmpty, priorValue != field.placeholderValue {
+            // Ordinary replacement uses ordinary deletion. The dedicated
+            // hardware-keyboard journey below still exercises Command-A and
+            // per-key entry, Cancel, and saving the exact fractional value.
+            if !alreadyFocused {
+                field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+            }
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: priorValue.count))
+            let cleared = field.value as? String ?? ""
+            guard cleared.isEmpty || cleared == field.placeholderValue else {
+                retainNavigationFailure(app, name: "Inventory quantity was not completely cleared")
+                XCTFail("Ordinary deletion must clear the prior quantity before replacement.", file: file, line: line)
+                return
+            }
+        }
+        field.typeText(replacement)
+        if field.value as? String != replacement {
+            retainNavigationFailure(app, name: "Quantity replacement mismatch for \(field.identifier)")
+        }
+        XCTAssertEqual(field.value as? String, replacement,
+                       "Quantity replacement must produce the requested value exactly.",
+                       file: file, line: line)
     }
 
     override func setUpWithError() throws {
@@ -5025,7 +5099,13 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertTrue(composerNavigation.buttons["SaveBillingDocument"].waitForExistence(timeout: 4),
                       "Create must stay in the sheet toolbar, not below the visible form.")
         XCTAssertEqual(app.buttons.matching(identifier: "SaveBillingDocument").count, 1)
-        XCTAssertTrue(waitForHittable(save, timeout: 4))
+        // A single accessibility predicate can consume the four-second override
+        // on CI. Use the same bounded readiness wait as the bundle editors.
+        let saveIsHittable = waitForHittable(save)
+        if !saveIsHittable {
+            retainNavigationFailure(app, name: "Edited \(kind.lowercased()) primary action is not reachable")
+        }
+        XCTAssertTrue(saveIsHittable, "The edited document must be saveable from its toolbar.")
         XCTAssertTrue(composerNavigation.frame.contains(save.frame), "The full primary action must be visible.")
         XCTAssertTrue(save.isEnabled); save.tap()
         let savedCustomer = app.staticTexts["ManagementBillingSavedCustomer"]
@@ -8189,7 +8269,7 @@ final class GunnAire_OpsUITests: XCTestCase {
         let addItem = app.buttons["Add Catalog Item"]
         for _ in 0..<14 where !addItem.isHittable { app.swipeUp() }
         XCTAssertTrue(waitForHittable(addItem)); addItem.tap()
-        XCTAssertTrue(app.navigationBars["Add Catalog Item"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.navigationBars["Add Catalog Item"].waitForExistence(timeout: 10))
         let composeForm = app.collectionViews["CatalogItemComposeForm"]
         XCTAssertTrue(composeForm.waitForExistence(timeout: 3))
         replaceText(in: app.textFields["QuickBooksCatalogItemName"], with: itemName)
@@ -8204,7 +8284,11 @@ final class GunnAire_OpsUITests: XCTestCase {
         func requireKeyboardDismissed() {
             let dismissed = XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "exists == false"), object: app.keyboards.firstMatch)
-            let result = XCTWaiter.wait(for: [dismissed], timeout: 5)
+            // Keyboard teardown is the transition this suite has repeatedly
+            // measured running past a short bound on a loaded runner. Match the
+            // ten seconds waitForHittable already uses for the same reason; the
+            // wait still returns the moment the keyboard is gone.
+            let result = XCTWaiter.wait(for: [dismissed], timeout: 10)
             if result != .completed { retainNavigationFailure(app, name: "Catalog keyboard did not dismiss") }
             XCTAssertEqual(result, .completed, "Catalog controls must release the keyboard without losing the draft.")
         }
@@ -8212,19 +8296,27 @@ final class GunnAire_OpsUITests: XCTestCase {
         let quantity = app.textFields["InventoryOpeningQuantity"]
         for _ in 0..<8 where !quantity.isHittable { composeForm.swipeUp() }
         if !waitForHittable(quantity) { retainNavigationFailure(app, name: "Inventory opening quantity is not reachable") }
-        XCTAssertTrue(waitForHittable(quantity)); replaceText(in: quantity, with: "4.25")
+        XCTAssertTrue(waitForHittable(quantity)); replaceInventoryQuantityText(app, quantity, in: composeForm, with: "4.25")
         let createInventory = app.buttons["CreateQuickBooksCatalogItem"]
-        replaceText(in: quantity, with: "invalid")
+        replaceInventoryQuantityText(app, quantity, in: composeForm, with: "invalid", alreadyFocused: true)
         XCTAssertFalse(createInventory.isEnabled, "Invalid quantity must not create an item with an old or empty value.")
         XCTAssertTrue(app.staticTexts["InventoryOpeningQuantityValidation"].exists)
-        replaceText(in: quantity, with: "4.25")
+        replaceInventoryQuantityText(app, quantity, in: composeForm, with: "4.25", alreadyFocused: true)
         XCTAssertTrue(createInventory.isEnabled)
         let done = app.buttons["DoneEditingCatalogItem"]
         XCTAssertTrue(waitForHittable(done)); done.tap()
         requireKeyboardDismissed()
         let date = app.textFields["InventoryOpeningDate"]
         for _ in 0..<8 where !date.isHittable { composeForm.swipeUp() }
-        XCTAssertTrue(waitForHittable(date)); replaceText(in: date, with: "2026-09-08")
+        XCTAssertTrue(waitForHittable(date))
+        // On CI this entry has intermittently left the app never reporting
+        // idle again (every later action waits 60 s). Keep what is on screen
+        // when it happens; healthy entry takes a few seconds.
+        let dateEntryStart = Date()
+        replaceText(in: date, with: "2026-09-08")
+        if Date().timeIntervalSince(dateEntryStart) > 30 {
+            retainNavigationFailure(app, name: "Inventory date entry did not settle")
+        }
         let typed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "2026-09-08"), object: date)
         XCTAssertEqual(XCTWaiter.wait(for: [typed], timeout: 5), .completed)
         XCTAssertTrue(waitForHittable(done)); done.tap()
@@ -8239,7 +8331,7 @@ final class GunnAire_OpsUITests: XCTestCase {
         let edit = app.buttons["Edit \(itemName)"]
         for _ in 0..<8 where !edit.isHittable { app.swipeUp() }
         XCTAssertTrue(waitForHittable(edit)); edit.tap()
-        XCTAssertTrue(app.navigationBars["Edit Catalog Item"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.navigationBars["Edit Catalog Item"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.textFields["CatalogEditSalesPrice"].value as? String, "125.375")
         let editForm = app.collectionViews["CatalogItemEditForm"]
         XCTAssertTrue(editForm.exists)
@@ -8273,9 +8365,22 @@ final class GunnAire_OpsUITests: XCTestCase {
         saved.name = "Saved inventory setup and original price"; saved.lifetime = .keepAlways; add(saved)
         // Physical-keyboard editing and Cancel must preserve the saved item,
         // including its original precision and opening-stock evidence.
+        // Initialize synthesized hardware input before focusing, matching
+        // exerciseBundleComposer(hardwareKeys:). Preserve Command-A and per-key
+        // entry so the exact-value assertions still detect selection failures.
+        app.typeKey(XCUIKeyboardKey.shift.rawValue, modifierFlags: [])
         savedQuantity.tap()
+        // Changing from the software keyboard to hardware input can move the
+        // sheet. Confirm focus and an unobstructed action before Command-A.
+        let hardwareReady = waitForHittable(done)
+        if !hardwareReady { retainNavigationFailure(app, name: "Inventory keyboard transition did not settle") }
+        XCTAssertTrue(hardwareReady, "The inventory editor must be active before hardware selection.")
+        let hardwareEntryStart = Date()
         savedQuantity.typeKey("a", modifierFlags: .command)
         for key in "6.5" { savedQuantity.typeKey(String(key), modifierFlags: []) }
+        if Date().timeIntervalSince(hardwareEntryStart) > 30 {
+            retainNavigationFailure(app, name: "Hardware inventory selection or entry did not settle")
+        }
         if savedQuantity.value as? String != "6.5" {
             retainNavigationFailure(app, name: "Hardware quantity draft did not retain the full decimal")
         }
@@ -8286,22 +8391,22 @@ final class GunnAire_OpsUITests: XCTestCase {
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.navigationBars["QuickBooks Management"].exists)
         XCTAssertTrue(waitForHittable(edit)); edit.tap()
-        XCTAssertTrue(app.navigationBars["Edit Catalog Item"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.navigationBars["Edit Catalog Item"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.textFields["CatalogEditSalesPrice"].value as? String, "125.375")
         for _ in 0..<8 where !savedQuantity.isHittable { editForm.swipeUp() }
         XCTAssertTrue(waitForHittable(savedQuantity))
         XCTAssertEqual(savedQuantity.value as? String, "4.25", "Cancel must discard only this unsaved edit.")
         XCTAssertEqual(app.textFields["InventoryOpeningDate"].value as? String, "2026-09-08")
         let stage = app.buttons["StageCatalogChanges"]
-        replaceText(in: savedQuantity, with: ".")
+        replaceInventoryQuantityText(app, savedQuantity, in: editForm, with: ".")
         XCTAssertFalse(stage.isEnabled, "Invalid quantity must not stage the prior saved setup.")
         XCTAssertTrue(app.staticTexts["InventoryOpeningQuantityValidation"].exists)
-        replaceText(in: savedQuantity, with: "6.5")
+        replaceInventoryQuantityText(app, savedQuantity, in: editForm, with: "6.5", alreadyFocused: true)
         XCTAssertTrue(stage.isEnabled)
         XCTAssertTrue(waitForHittable(stage)); stage.tap()
-        XCTAssertTrue(app.navigationBars["QuickBooks Management"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.navigationBars["QuickBooks Management"].waitForExistence(timeout: 10))
         XCTAssertTrue(waitForHittable(edit)); edit.tap()
-        XCTAssertTrue(app.navigationBars["Edit Catalog Item"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.navigationBars["Edit Catalog Item"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.textFields["CatalogEditSalesPrice"].value as? String, "125.375")
         for _ in 0..<8 where !savedQuantity.isHittable { editForm.swipeUp() }
         XCTAssertTrue(waitForHittable(savedQuantity))
@@ -8334,7 +8439,13 @@ final class GunnAire_OpsUITests: XCTestCase {
         func requireContextualControl(_ evidenceName: String) {
             if !waitForHittable(done) { retainNavigationFailure(app, name: evidenceName) }
             XCTAssertTrue(waitForHittable(done))
-            XCTAssertEqual(app.buttons.matching(identifier: "DoneEditingCatalogItem").count, 1)
+            // Right after a rotation the accessibility tree can briefly hold the
+            // outgoing and incoming copies of the control. Wait for it to settle;
+            // a duplicate that persists still fails here.
+            let doneControls = app.buttons.matching(identifier: "DoneEditingCatalogItem")
+            let single = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 1"), object: doneControls)
+            XCTAssertEqual(XCTWaiter.wait(for: [single], timeout: 3), .completed,
+                           "Exactly one Done Editing control must remain once the layout settles (found \(doneControls.count)).")
             XCTAssertEqual(done.label, "Done Editing Catalog Item")
             // The sheet's navigation bar establishes its horizontal bounds.
             // A global keyboard accessory outside the sheet must not pass.
@@ -8353,7 +8464,8 @@ final class GunnAire_OpsUITests: XCTestCase {
         }
         func requireEditingEnded() {
             let ended = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: controls)
-            XCTAssertEqual(XCTWaiter.wait(for: [ended], timeout: 5), .completed)
+            XCTAssertEqual(XCTWaiter.wait(for: [ended], timeout: 10), .completed,
+                           "Done Editing must clear the focused field and remove the sheet control.")
             XCTAssertTrue(navigation.exists, "Ending field editing must not save or dismiss the item.")
         }
         func rotateDevice(to orientation: UIDeviceOrientation) {
@@ -8383,17 +8495,31 @@ final class GunnAire_OpsUITests: XCTestCase {
         let form = app.collectionViews["CatalogItemComposeForm"]
         let quantity = app.textFields["InventoryOpeningQuantity"]
         for _ in 0..<8 where !quantity.isHittable { form.swipeUp() }
-        XCTAssertTrue(waitForHittable(quantity)); replaceText(in: quantity, with: "4.25")
-        quantity.typeKey("a", modifierFlags: .command)
-        for key in "6.5" { quantity.typeKey(String(key), modifierFlags: []) }
+        XCTAssertTrue(waitForHittable(quantity))
+        let initialQuantity = quantity.value as? String ?? ""
+        XCTAssertTrue(initialQuantity.isEmpty || initialQuantity == quantity.placeholderValue)
+        // The companion largest-text inventory setup test keeps the hardware
+        // Command-A/per-key decimal coverage. This rotation acceptance focuses
+        // the same field in landscape and verifies exact decimal replacement
+        // without letting XCTest's hardware-key idle wait dominate the layout
+        // assertion this test owns.
+        replaceInventoryQuantityText(app, quantity, in: form, with: "4.25")
+        XCTAssertEqual(quantity.value as? String, "4.25")
+        replaceInventoryQuantityText(app, quantity, in: form, with: "6.5", alreadyFocused: true)
         XCTAssertEqual(quantity.value as? String, "6.5")
-        requireContextualControl("Inventory action after hardware-style input")
+        requireContextualControl("Inventory action after exact quantity entry")
         rotateDevice(to: .portrait)
         requireContextualControl("Inventory action after returning to portrait")
         done.tap(); requireEditingEnded()
         XCTAssertEqual(quantity.value as? String, "6.5")
-        XCTAssertTrue(waitForHittable(app.buttons["Cancel"])); app.buttons["Cancel"].tap()
-        XCTAssertTrue(app.navigationBars["QuickBooks Management"].waitForExistence(timeout: 3))
+        // On the hosted iPad the first post-rotation hit test took
+        // more than ten seconds while checking the keyboard and Cancel.
+        let cancelCatalog = app.buttons["Cancel"]
+        let cancelReady = waitForHittable(cancelCatalog, timeout: 20)
+        if !cancelReady { retainNavigationFailure(app, name: "Catalog Cancel unavailable after keyboard dismissal") }
+        XCTAssertTrue(cancelReady, "Cancel must remain tappable after returning to portrait.")
+        cancelCatalog.tap()
+        XCTAssertTrue(app.navigationBars["QuickBooks Management"].waitForExistence(timeout: 10))
         XCTAssertTrue(waitForHittable(addItem)); addItem.tap()
         XCTAssertTrue(navigation.waitForExistence(timeout: 3))
         XCTAssertFalse(controls.exists)
