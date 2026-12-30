@@ -85,18 +85,10 @@ final class GunnAire_OpsUITests: XCTestCase {
                 // it can still overlap its frame; XCTest then finds no hit point.
                 let keyboard = app.keyboards.firstMatch
                 if keyboard.exists, keyboard.frame.intersects(frame) { return false }
-                // Even then XCTest can record "Failed to determine hittability"
-                // for a control whose layout has not settled. During this
-                // bounded wait that is "not yet", not a failure: the assertion
-                // on the returned value still fails if it never becomes hittable.
-                let options = XCTExpectedFailure.Options()
-                options.isStrict = false
-                options.issueMatcher = { $0.compactDescription.contains("Failed to determine hittability") }
-                var hittable = false
-                XCTExpectFailure("Hittability can be undetermined while the layout settles.", options: options) {
-                    hittable = element.isHittable
-                }
-                return hittable
+                // A failed XCTest query must remain a real failure. Expected-
+                // failure masking can terminate a test with continueAfterFailure
+                // disabled while reporting a pass before later assertions run.
+                return element.isHittable
             },
             object: element
         )
@@ -5048,7 +5040,13 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertTrue(composerNavigation.buttons["SaveBillingDocument"].waitForExistence(timeout: 4),
                       "Create must stay in the sheet toolbar, not below the visible form.")
         XCTAssertEqual(app.buttons.matching(identifier: "SaveBillingDocument").count, 1)
-        XCTAssertTrue(waitForHittable(save, timeout: 4))
+        // A single accessibility predicate can consume the four-second override
+        // on CI. Use the same bounded readiness wait as the bundle editors.
+        let saveIsHittable = waitForHittable(save)
+        if !saveIsHittable {
+            retainNavigationFailure(app, name: "Edited \(kind.lowercased()) primary action is not reachable")
+        }
+        XCTAssertTrue(saveIsHittable, "The edited document must be saveable from its toolbar.")
         XCTAssertTrue(composerNavigation.frame.contains(save.frame), "The full primary action must be visible.")
         XCTAssertTrue(save.isEnabled); save.tap()
         let savedCustomer = app.staticTexts["ManagementBillingSavedCustomer"]
