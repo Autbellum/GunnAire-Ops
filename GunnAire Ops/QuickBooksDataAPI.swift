@@ -2992,6 +2992,10 @@ struct QuickBooksAddress: Codable {
     var CountrySubDivisionCode: String? = nil
     var PostalCode: String? = nil
     var Country: String? = nil
+    var Line2: String? = nil
+    var Line3: String? = nil
+    var Line4: String? = nil
+    var Line5: String? = nil
 }
 
 nonisolated struct QuickBooksLineItem: Codable, Sendable {
@@ -3334,7 +3338,8 @@ enum QuickBooksCustomerCreateOperation {
     ) -> Bool {
         conflicts(normalizedEmail(draft.email), normalizedEmail(remote.PrimaryEmailAddr?.Address)) ||
         conflicts(normalizedPhone(draft.phone), normalizedPhone(remote.PrimaryPhone?.FreeFormNumber)) ||
-        conflicts(normalizedText(draft.billingAddress), normalizedText(remote.BillAddr?.Line1))
+        (!normalizedText(draft.billingAddress).isEmpty && !normalizedText(remote.BillAddr?.singleLine).isEmpty &&
+            remote.BillAddr?.agrees(with: draft.billingAddress) != true)
     }
 
     private static func hasMatchingContactEvidence(
@@ -3343,7 +3348,7 @@ enum QuickBooksCustomerCreateOperation {
     ) -> Bool {
         matches(normalizedEmail(draft.email), normalizedEmail(remote.PrimaryEmailAddr?.Address)) ||
         matches(normalizedPhone(draft.phone), normalizedPhone(remote.PrimaryPhone?.FreeFormNumber)) ||
-        matches(normalizedText(draft.billingAddress), normalizedText(remote.BillAddr?.Line1))
+        remote.BillAddr?.agrees(with: draft.billingAddress) == true
     }
 
     private static func conflicts(_ local: String, _ remote: String) -> Bool {

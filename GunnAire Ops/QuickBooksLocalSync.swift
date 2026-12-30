@@ -141,7 +141,7 @@ enum QuickBooksLocalSync {
             customer.name = quickBooksCustomer.DisplayName
             customer.email = quickBooksCustomer.PrimaryEmailAddr?.Address
             customer.phone = quickBooksCustomer.PrimaryPhone?.FreeFormNumber
-            customer.address = quickBooksCustomer.BillAddr?.Line1
+            customer.address = quickBooksCustomer.BillAddr?.singleLine
             customersByQBID[quickBooksCustomer.Id] = customer
 
         }
@@ -297,7 +297,7 @@ enum QuickBooksLocalSync {
                 estimate.proposalIsRecommended = QuickBooksEstimateLineage.isRecommendedOption(from: quickBooksEstimate.PrivateNote)
             }
             if estimate.siteAddress?.nilIfEmpty == nil {
-                estimate.siteAddress = quickBooksEstimate.ShipAddr?.Line1
+                estimate.siteAddress = quickBooksEstimate.ShipAddr?.singleLine
             }
             estimatesByQBID[quickBooksEstimate.Id] = estimate
         }
@@ -365,7 +365,7 @@ enum QuickBooksLocalSync {
                 invoice.dueDate = importedDueDate
             }
             if invoice.siteAddress?.nilIfEmpty == nil {
-                invoice.siteAddress = quickBooksInvoice.ShipAddr?.Line1
+                invoice.siteAddress = quickBooksInvoice.ShipAddr?.singleLine
             }
             if QuickBooksBalanceReconciliation.apply(quickBooksInvoice, to: invoice) {
                 refreshedInvoiceQuickBooksIDs.insert(quickBooksInvoice.Id)

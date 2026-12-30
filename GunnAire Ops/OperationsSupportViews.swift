@@ -3268,6 +3268,8 @@ private struct CustomerEditorView: View {
     @State private var maintenanceAgreementPendingCancellation: RecurringMaintenanceContract?
     @State private var maintenanceAgreementCancellationReason = ""
     @State private var customerActionMessage: String?
+    @State private var serviceLocationNeedingChoice: CustomerServiceLocation?
+    @State private var customerSaveFailure: String?
     @State private var isSyncingCustomer = false
     @State private var customerPublicationOwner: CustomerPublicationWorkflow?
     @State private var showingDeleteConfirmation = false
@@ -3812,6 +3814,7 @@ private struct CustomerEditorView: View {
                 TextField("Billing / Default Address", text: $address, axis: .vertical)
                     .lineLimit(2...3)
                     .disabled(!canEditCustomerRecords)
+                    .accessibilityIdentifier("CustomerRecordAddress")
                 TextField("Email", text: $email)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
@@ -3819,6 +3822,7 @@ private struct CustomerEditorView: View {
                 TextField("Phone", text: $phone)
                     .keyboardType(.phonePad)
                     .disabled(!canEditCustomerRecords)
+                    .accessibilityIdentifier("CustomerRecordPhone")
                 Section("Contact Preferences") {
                     Picker("Preferred Contact", selection: $preferredContactMethod) {
                         ForEach(CustomerContactMethod.allCases) { method in
@@ -4427,24 +4431,18 @@ private struct CustomerEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if canEditCustomerRecords {
-                    Button("Save") {
-                        customer.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        customer.address = address.nilIfBlank
-                        customer.email = email.nilIfBlank
-                        customer.phone = phone.nilIfBlank
-                        customer.allowsTransactionalEmail = allowsTransactionalEmail
-                        customer.allowsServiceText = allowsServiceText
-                        customer.allowsMarketing = allowsMarketing
-                        customer.preferredContactMethod = preferredContactMethod
-                        customer.communicationConsentUpdatedAt = Date()
-                        dismiss()
-                    }
+                    Button("Save") { requestCustomerSave() }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
                         Button("Done") { dismiss() }
                     }
                 }
             }
+            .modifier(CustomerRecordSaveAlerts(
+                locationInQuestion: $serviceLocationNeedingChoice,
+                failure: $customerSaveFailure,
+                onChoice: saveCustomerRecord(updating:)
+            ))
             .confirmationDialog("Remove this customer from the app?", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
                 Button("Remove Customer and Local Records", role: .destructive) {
                     deleteCustomer()
@@ -6192,6 +6190,39 @@ private struct CustomerEditorView: View {
         }
     }
 
+    private var customerRecordEdit: CustomerRecordEdit {
+        CustomerRecordEdit(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            address: address.nilIfBlank,
+            email: email.nilIfBlank,
+            phone: phone.nilIfBlank,
+            allowsTransactionalEmail: allowsTransactionalEmail,
+            allowsServiceText: allowsServiceText,
+            allowsMarketing: allowsMarketing,
+            preferredContactMethod: preferredContactMethod
+        )
+    }
+
+    private func requestCustomerSave() {
+        guard canEditCustomerRecords else { return }
+        if let location = customerRecordEdit.outdatedPrimaryLocation(for: customer, in: serviceLocations) {
+            serviceLocationNeedingChoice = location
+        } else {
+            saveCustomerRecord(updating: nil)
+        }
+    }
+
+    private func saveCustomerRecord(updating location: CustomerServiceLocation?) {
+        guard canEditCustomerRecords else { return }
+        do {
+            try customerRecordEdit.save(to: customer, updating: location, context: modelContext)
+            dismiss()
+        } catch {
+            customerActionMessage = "Your last changes were not saved."
+            customerSaveFailure = "Your changes are still on this screen. Try Save again. \(error.localizedDescription)"
+        }
+    }
+
     private func saveServiceLocation() {
         guard canEditCustomerRecords else { return }
         let trimmedAddress = newServiceLocationAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6233,7 +6264,15 @@ private struct CustomerEditorView: View {
         if newServiceLocationIsPrimary || customerServiceLocations.filter({ $0.id != location.id && $0.isActive }).isEmpty {
             CustomerServiceLocationPolicy.setPrimary(location, among: customerServiceLocations + [location])
         }
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            // Keep the editor open on this same location, so another attempt
+            // saves it instead of finding a duplicate address.
+            editingServiceLocationID = location.id
+            customerActionMessage = "Could not save this service location. Try again. \(error.localizedDescription)"
+            return
+        }
         customerActionMessage = "Saved service location \(location.displayName)."
         resetServiceLocationEditor()
     }

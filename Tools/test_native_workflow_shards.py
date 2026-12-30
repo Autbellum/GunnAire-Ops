@@ -47,6 +47,18 @@ class NativeWorkflowShardTests(unittest.TestCase):
             "testScheduledJobOpensHVACSafetyCheckAndReturnsToTheJob",
             "testJobDocumentationOpensHVACSafetyCheckAndReturnsToTheJob",
             "testExpenseJobPickerKeepsPendingCustomerVisibleAndBlocksSubmission",
+            "testEditedCustomerAddressAsksAboutTheServiceLocationAndIsSaved",
+            "testAdministratorCreatesCustomerOfflineAndHandsItToCustomerSync",
+            "testCustomerRecordUsesFocusedOperationalWorkspaces",
+            "testStandardCustomerRecordIsReadOnlyAndKeepsReviewNavigation",
+            "testFieldFormDraftSurvivesTerminationAndCompletesOnlyOnce",
+            "testFieldFormLostCompletionAcknowledgementRecoversWithoutAnotherCopy",
+            "testRetiredFieldFormDraftKeepsOriginalAnswersUntilExplicitDiscard",
+            "testSavedFieldFormHistoryRetainsOriginalRevisionAndExplainsUnreadableRecords",
+            "testAdministratorCanCreateARequiredFieldFormTemplate",
+            "testJobWorkStageSurfacesRequiredFieldFormsWithoutOverloadingTheWorkspace",
+            "testEquipmentEditorUsesProgressiveDisclosureInTheCustomerRecord",
+            "testPendingEstimateRequiresTraceableCustomerApprovalEvidence",
         ):
             self.assertIn(name, declared)
         self.assertEqual(len(declared), len(set(declared)))

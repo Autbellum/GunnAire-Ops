@@ -70,7 +70,14 @@ struct QuickBooksCustomerAgreement {
 
     static func digest(_ remote: QuickBooksCustomer) -> String {
         digest(name: remote.DisplayName, email: remote.PrimaryEmailAddr?.Address,
-               phone: remote.PrimaryPhone?.FreeFormNumber, address: remote.BillAddr?.Line1)
+               phone: remote.PrimaryPhone?.FreeFormNumber, address: remote.BillAddr?.singleLine)
+    }
+
+    /// Earlier imports saved only the first street line. A customer still
+    /// holding exactly that was never edited and may receive the full address.
+    private static func isEarlierImport(_ customer: Customer, of remote: QuickBooksCustomer) -> Bool {
+        digest(customer) == digest(name: remote.DisplayName, email: remote.PrimaryEmailAddr?.Address,
+                                   phone: remote.PrimaryPhone?.FreeFormNumber, address: remote.BillAddr?.Line1)
     }
 
     struct Selection {
@@ -88,7 +95,8 @@ struct QuickBooksCustomerAgreement {
                 continue
             }
             let current = Self.digest(matches[0])
-            if current == Self.digest(record) || current == digests[record.Id] {
+            if current == Self.digest(record) || current == digests[record.Id] ||
+                Self.isEarlierImport(matches[0], of: record) {
                 importable.append(record)
             } else {
                 kept += 1
