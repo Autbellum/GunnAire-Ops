@@ -43,6 +43,19 @@ class NativeWorkflowShardTests(unittest.TestCase):
             "testStaffCloudKitAdministratorReviewReturnsToSettingsAndRetainsOriginalInvitation",
             "testReceiptRejectsAnotherJobsScheduledEstimateAndRecoversOriginalTarget",
             "testCatalogEditingControlsStayInsideTheSheetAcrossRotation",
+            "testEditedCustomerAddressAsksAboutTheServiceLocationAndIsSaved",
+            "testAdministratorCreatesCustomerOfflineAndHandsItToCustomerSync",
+            "testCustomerRecordUsesFocusedOperationalWorkspaces",
+            "testStandardCustomerRecordIsReadOnlyAndKeepsReviewNavigation",
+            "testFieldFormDraftSurvivesTerminationAndCompletesOnlyOnce",
+            "testFieldFormLostCompletionAcknowledgementRecoversWithoutAnotherCopy",
+            "testRetiredFieldFormDraftKeepsOriginalAnswersUntilExplicitDiscard",
+            "testSavedFieldFormHistoryRetainsOriginalRevisionAndExplainsUnreadableRecords",
+            "testAdministratorCanCreateARequiredFieldFormTemplate",
+            "testJobWorkStageSurfacesRequiredFieldFormsWithoutOverloadingTheWorkspace",
+            "testEquipmentEditorUsesProgressiveDisclosureInTheCustomerRecord",
+            "testPendingEstimateRequiresTraceableCustomerApprovalEvidence",
+            "testAdministratorCreatesAndRetiresCompactRecurringTechnicianHours",
         ):
             self.assertIn(name, declared)
         self.assertEqual(len(declared), len(set(declared)))

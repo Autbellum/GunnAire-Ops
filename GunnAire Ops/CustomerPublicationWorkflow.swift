@@ -48,6 +48,8 @@ final class CustomerPublicationWorkflow {
         guard !busy else { throw QuickBooksBillingWorkflowError.busy }
         busy = true
         defer { busy = false }
+        QuickBooksPublicationActivity.shared.begin()
+        defer { QuickBooksPublicationActivity.shared.end() }
         try check()
         let remote: QuickBooksCustomer = try await workflow.perform { _ in
             try await withCheckedThrowingContinuation { continuation in
@@ -61,6 +63,8 @@ final class CustomerPublicationWorkflow {
         guard !busy else { throw QuickBooksBillingWorkflowError.busy }
         busy = true
         defer { busy = false }
+        QuickBooksPublicationActivity.shared.begin()
+        defer { QuickBooksPublicationActivity.shared.end() }
         try check()
         let request = try CustomerPublicationBoundary.request(workflow: workflow, draft: draft)
         let response = try await workflow.perform { _ in try await transport(id) }

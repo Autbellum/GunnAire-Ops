@@ -6101,8 +6101,10 @@ extension ContentView {
             }
 
             do {
+                let selection = try QuickBooksAutomaticSync.shared.customerSelection(customers, context: modelContext)
+                QuickBooksAutomaticSync.shared.requestSync()
                 try QuickBooksLocalSync.importSnapshot(
-                    customers: customers,
+                    customers: selection.importable,
                     items: items,
                     estimates: estimates,
                     invoices: invoices,

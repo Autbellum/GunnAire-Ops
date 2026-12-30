@@ -173,6 +173,8 @@ final class QuickBooksCatalogWorkflow {
     func execute(configuration: BackendQuickBooksAccountingConfiguration? = nil) async throws -> Outcome {
         guard !started else { throw QuickBooksCatalogWorkflowError.busy }
         started = true
+        QuickBooksPublicationActivity.shared.begin()
+        defer { QuickBooksPublicationActivity.shared.end() }
         let evidence: (QuickBooksItem, Bool) = try await run.perform {
             try self.checkItem()
             switch self.mode {
