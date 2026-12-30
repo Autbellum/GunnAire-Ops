@@ -4082,15 +4082,22 @@ final class GunnAire_OpsUITests: XCTestCase {
             serviceDiagnostic.exists,
             "The second required form was not present in the current iPad accessibility viewport."
         )
-        let otherForms = app.staticTexts["Other and completed forms"]
-        for _ in 0..<3 where !otherForms.exists {
-            app.swipeUp()
-        }
-        XCTAssertTrue(otherForms.exists)
+        // Both starter forms for a service job are required and listed above, so
+        // no empty group is offered, and no other job type's form appears.
+        let unexpected = app.staticTexts.matching(NSPredicate(
+            format: "label == %@ OR label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS %@",
+            "Other and completed forms", "Repair Completion", "Replacement Commissioning", "Install Start-Up"
+        ))
         let workEvidence = XCTAttachment(screenshot: app.screenshot())
         workEvidence.name = "Required service forms in the job work stage"
         workEvidence.lifetime = .keepAlways
         add(workEvidence)
+        // Rows load as they scroll into view, so look at each position.
+        for _ in 0..<3 {
+            XCTAssertEqual(unexpected.count, 0)
+            app.swipeUp()
+        }
+        XCTAssertEqual(unexpected.count, 0)
     }
 
     @MainActor
