@@ -255,6 +255,21 @@ struct QuickBooksHistoryPage: Decodable {
     }
 }
 
+/// Identifies exactly which stored versions one collection projects. The server
+/// only ever adds versions or withdraws a deleted record, so an added version
+/// raises the last sequence and a withdrawn record lowers the count.
+struct QuickBooksCollectionState: Equatable {
+    let connectionRevision: String
+    let throughSequence: Int
+    let versionCount: Int
+
+    init(_ page: QuickBooksHistoryPage) {
+        connectionRevision = page.connectionRevision
+        throughSequence = page.throughSequence
+        versionCount = page.versionCount
+    }
+}
+
 /// A full observation-history projection, not an applied-event receipt. The
 /// server retains the canonical versions; no raw customer/accounting history is
 /// written to UserDefaults or a device cache. Every refresh reads from zero, so
@@ -371,6 +386,18 @@ struct QuickBooksHistoryPage: Decodable {
         }
         proofs[entity] = first.metadataOnly
         return records
+    }
+
+    /// Captures the latest QuickBooks changes for one collection and returns what
+    /// the server now holds, without reading the records. It proves nothing
+    /// about the records themselves and cannot authorize an import.
+    func captureState(of entity: QuickBooksChangeEntity) async throws -> QuickBooksCollectionState {
+        QuickBooksCollectionState(try await request(entity: entity))
+    }
+
+    /// The collections this reader downloaded and verified completely.
+    func verifiedStates() -> [QuickBooksChangeEntity: QuickBooksCollectionState] {
+        proofs.mapValues { QuickBooksCollectionState($0) }
     }
 
     func catalogHistory() throws -> QuickBooksCatalogHistoryBatch {

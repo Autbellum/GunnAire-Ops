@@ -277,3 +277,8 @@ at the start of every turn; append to it rather than rewriting it.
   6e27407 CI failed two iPad UI tests (inventory offline setup — the known hang PR #96 contains —
   and invoice composer bundle editing), but its tree is identical to PR #28 head 63ec8a4, which
   passed all three native jobs (run 37391841664). Eric runs the script on the Mac after merging.
+- 2026-12-30 Claude (cloud): build 2026123001 ports the PR #111 QuickBooks customer sync onto
+  main 22a78b4 (build 2026101101, the build on Eric's iPad) instead of shipping PR #111's base,
+  which needs server routes production does not have and new CloudKit fields. It also fixes the
+  Technician Availability crash; PR #102 still has that crash. `generated/release-2026123001.sh`
+  archives this branch directly, so main does not have to change first.

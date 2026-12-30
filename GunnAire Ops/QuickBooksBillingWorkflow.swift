@@ -349,6 +349,8 @@ final class QuickBooksBillingWorkflow {
     func execute(configuration: BackendQuickBooksAccountingConfiguration? = nil) async throws -> Outcome {
         guard !started else { throw QuickBooksBillingWorkflowError.busy }
         started = true
+        QuickBooksPublicationActivity.shared.begin()
+        defer { QuickBooksPublicationActivity.shared.end() }
         return try await run.perform {
             try self.check()
             if let client = self.api.billingPublicationClient {
@@ -502,6 +504,8 @@ final class QuickBooksBillingWorkflow {
     }
 
     func resumeOriginalFromReview() async throws -> Outcome {
+        QuickBooksPublicationActivity.shared.begin()
+        defer { QuickBooksPublicationActivity.shared.end() }
         let shared = try openSharedReview()
         guard let pending = shared.journal.pending, pending.draftRevision == (try billingDraftRevision()) else { throw BillingNativeError.originalDraft }
         try check()
@@ -517,6 +521,8 @@ final class QuickBooksBillingWorkflow {
     }
 
     func recoverOriginalFromReview() async throws -> Outcome {
+        QuickBooksPublicationActivity.shared.begin()
+        defer { QuickBooksPublicationActivity.shared.end() }
         let shared = try openSharedReview()
         let result = try await shared.recover(revision: billingDraftRevision())
         return try applySharedConfirmation(invoice: result.invoice, estimate: result.estimate, recovered: true)
@@ -708,10 +714,13 @@ final class QuickBooksBillingWorkflow {
                 guard let token = current.SyncToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
                     throw QuickBooksDataAPI.QBError.missingSyncToken(entity: "invoice")
                 }
+                // An unchanged address keeps QuickBooks' own city, state and ZIP.
+                let shipAddress = taxAddresses == nil && current.ShipAddr?.agrees(with: invoice.siteAddress) == true
+                    ? current.ShipAddr : payload.ShipAddr
                 attemptedWrite = true
                 remote = try await run.receive { api.updateInvoice(.init(Id: identifier, SyncToken: token,
                     CustomerRef: payload.CustomerRef, Line: payload.Line, PrivateNote: payload.PrivateNote,
-                    BillEmail: payload.BillEmail, ShipAddr: payload.ShipAddr, ShipFromAddr: payload.ShipFromAddr, DueDate: payload.DueDate,
+                    BillEmail: payload.BillEmail, ShipAddr: shipAddress, ShipFromAddr: payload.ShipFromAddr, DueDate: payload.DueDate,
                     GlobalTaxCalculation: payload.GlobalTaxCalculation, ApplyTaxAfterDiscount: payload.ApplyTaxAfterDiscount), completion: $0) }
             } else {
                 let remotes = try await run.receive(api.fetchInvoices)

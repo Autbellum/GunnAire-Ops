@@ -670,7 +670,9 @@ struct TechnicianAvailabilityView: View {
                                 ForEach(activeWorkShifts) { shift in
                                     workShiftRow(shift, includesRetirement: false)
                                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                            Button("Retire", role: .destructive) { workShiftToRetire = shift }
+                                            // Opens a form. A destructive role would remove the row at once.
+                                            Button("Retire") { workShiftToRetire = shift }
+                                                .tint(.red)
                                         }
                                 }
                             }
@@ -716,7 +718,9 @@ struct TechnicianAvailabilityView: View {
                                     }
                                     .padding(.vertical, 2)
                                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                        Button("Cancel", role: .destructive) { blockToCancel = block }
+                                        // Opens a form. A destructive role would remove the row at once.
+                                        Button("Cancel") { blockToCancel = block }
+                                            .tint(.red)
                                     }
                                 }
                             }
