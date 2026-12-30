@@ -1,4 +1,5 @@
-"""Server-owned customer create/link intents; never a general accounting proxy.
+"""Server-owned customer create/link intents and reviewed contact updates;
+never a general accounting proxy.
 
 Only administrators may mutate the shared customer directory. Field documents
 remain saved until an administrator establishes their accounting customer link.
@@ -111,25 +112,138 @@ def validated_remote(remote):
     return remote
 
 
+ADDRESS_LINES = ("Line1", "Line2", "Line3", "Line4", "Line5")
+ADDRESS_FIELDS = ADDRESS_LINES + ("City", "CountrySubDivisionCode", "PostalCode", "Country")
+CONTACT_FIELDS = (("name", "DisplayName", None, 500), ("phone", "PrimaryPhone", "FreeFormNumber", 30),
+                  ("email", "PrimaryEmailAddr", "Address", 100), ("address", "BillAddr", None, 500))
+
+
+def address_part(address, field):
+    value = address.get(field) if isinstance(address, dict) else None
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def single_line_address(address):
+    """The same one-line form the app stores; see QuickBooksAddressText.swift."""
+    street = [part for part in (address_part(address, field) for field in ADDRESS_LINES) if part]
+    region = " ".join(part for part in (address_part(address, "CountrySubDivisionCode"), address_part(address, "PostalCode")) if part)
+    locality = [part for part in (address_part(address, "City"), region) if part]
+    parts = list(street)
+    if locality and not ", ".join(street).casefold().endswith(", ".join(locality).casefold()):
+        parts += locality
+    country = address_part(address, "Country")
+    if country and country.upper() not in ("US", "USA", "UNITED STATES"):
+        parts.append(country)
+    return ", ".join(parts)
+
+
+def structured_address(value, current):
+    """Split an ordinary US address; anything else stays whole in the first line.
+
+    Every part QuickBooks currently holds is named, so a previous suite, city or
+    ZIP can never remain beside the new street.
+    """
+    match = re.fullmatch(r"(.+), ([^,]+), ([A-Z]{2}) (\d{5}(?:-\d{4})?)", value)
+    result = {"Line1": match[1], "City": match[2], "CountrySubDivisionCode": match[3],
+              "PostalCode": match[4]} if match else {"Line1": value}
+    if single_line_address(result) != value:
+        result = {"Line1": value}
+    for field in ADDRESS_FIELDS:
+        kept = field == "Country" and address_part(current, field).upper() in ("US", "USA", "UNITED STATES")
+        if field not in result and address_part(current, field) and not kept:
+            result[field] = ""
+    return result
+
+
+def address_agrees(value, address):
+    """More detail about the same street is agreement; another place is not."""
+    value, first = text(value), text(address_part(address, "Line1"))
+    if value in (first, text(single_line_address(address))):
+        return True
+    street_only = not any(address_part(address, field) for field in ADDRESS_FIELDS if field not in ("Line1", "Country"))
+    return bool(street_only and first and value.startswith(first + ","))
+
+
+def contact_details(remote):
+    return {"name": remote["DisplayName"], "phone": remote.get("PrimaryPhone", {}).get("FreeFormNumber") or None,
+            "email": remote.get("PrimaryEmailAddr", {}).get("Address") or None,
+            "address": single_line_address(remote.get("BillAddr")) or None}
+
+
+def same_detail(left, right):
+    return " ".join((left or "").split()) == " ".join((right or "").split())
+
+
+def validated_update(payload):
+    required = {"companyID", "realmID", "environment", "localCustomerID", "providerID", "expected", "desired"}
+    if not isinstance(payload, dict) or set(payload) not in (required, required | {"connectionRevision"}):
+        raise failure("invalid_request", "Use the supported customer update fields only.", 400)
+    if payload["environment"] not in ("sandbox", "production"):
+        raise failure("invalid_request", "Choose a valid QuickBooks environment.", 400)
+    for side in ("expected", "desired"):
+        details = payload[side]
+        # An absent detail means the customer has none.
+        if (not isinstance(details, dict) or set(details) - {"name", "phone", "email", "address"} or "name" not in details
+                or any(value is not None and (not isinstance(value, str) or len(value) > 4000) for value in details.values())):
+            raise failure("invalid_request", "Use the supported customer contact fields.", 400)
+    expected, desired = ({name: payload[side].get(name) for name, *_ in CONTACT_FIELDS} for side in ("expected", "desired"))
+    changed = {}
+    for name, field, child, limit in CONTACT_FIELDS:
+        value = desired[name]
+        if same_detail(value, expected[name]):
+            continue
+        if value is None or not value.strip():
+            raise failure("detail_removal", "Remove a customer's phone, email or address in QuickBooks.", 400)
+        value = " ".join(value.split())
+        if len(value) > limit:
+            raise failure("invalid_customer", "Review the customer's name, phone, email and billing-address lengths.", 400)
+        changed[name] = value
+    # The create rules also apply to every changed detail.
+    validate_customer({"DisplayName": changed.get("name", "unchanged"),
+                       **({"PrimaryPhone": {"FreeFormNumber": changed["phone"]}} if "phone" in changed else {}),
+                       **({"PrimaryEmailAddr": {"Address": changed["email"]}} if "email" in changed else {}),
+                       **({"BillAddr": {"Line1": changed["address"]}} if "address" in changed else {})})
+    return {"company_id": canonical_uuid(payload["companyID"]), "realm_id": reference(payload["realmID"]),
+            "environment": payload["environment"], "local_customer_id": canonical_uuid(payload["localCustomerID"]),
+            "provider_id": reference(payload["providerID"]), "expected": expected, "desired": desired, "changed": changed,
+            **connection_pin(payload)}
+
+
+def update_payload(remote, changed):
+    result = {"Id": remote["Id"], "SyncToken": remote["SyncToken"], "sparse": True}
+    for name, field, child, _ in CONTACT_FIELDS:
+        if name in changed:
+            result[field] = (structured_address(changed[name], remote.get("BillAddr")) if name == "address"
+                             else {child: changed[name]} if child else changed[name])
+    return result
+
+
 def contact_values(customer):
     phone = "".join(char for char in customer.get("PrimaryPhone", {}).get("FreeFormNumber", "") if char.isdigit())
     if len(phone) == 11 and phone.startswith("1"):
         phone = phone[1:]
-    return (phone, text(customer.get("PrimaryEmailAddr", {}).get("Address")), text(customer.get("BillAddr", {}).get("Line1")))
+    return (phone, text(customer.get("PrimaryEmailAddr", {}).get("Address")))
 
 
 def public_customer(remote):
     # Provider customers can include tax identifiers, balances and private notes.
     # Native linking requires only contact identity and the explicit active flag.
     result = {key: remote[key] for key in ("Id", "DisplayName", "Active")}
-    for field, child in (("PrimaryPhone", "FreeFormNumber"), ("PrimaryEmailAddr", "Address"), ("BillAddr", "Line1")):
+    for field, child in (("PrimaryPhone", "FreeFormNumber"), ("PrimaryEmailAddr", "Address")):
         if remote.get(field, {}).get(child):
             result[field] = {child: remote[field][child]}
+    address = {field: remote["BillAddr"][field] for field in ADDRESS_FIELDS
+               if address_part(remote.get("BillAddr"), field)}
+    if address:
+        result["BillAddr"] = address
     return result
 
 
 def compatible(customer, remote, *, exact=False):
     if text(customer["DisplayName"]) != text(remote["DisplayName"]):
+        return False
+    left, right = customer.get("BillAddr", {}).get("Line1"), remote.get("BillAddr", {})
+    if left and (exact or single_line_address(right)) and not address_agrees(left, right):
         return False
     return all((not left or left == right) if exact else (not left or not right or left == right)
                for left, right in zip(contact_values(customer), contact_values(remote)))
@@ -321,6 +435,56 @@ class CustomerPublisher:
 
     def publish(self, session_id, payload):
         return self.run(session_id, self.reserve(session_id, payload)["id"], allow_send=True)
+
+    def update(self, session_id, payload):
+        """Send a linked customer's changed contact details, only over the
+        QuickBooks values the caller last saw.
+
+        Nothing is stored: a retry reads QuickBooks first, so an update that
+        already arrived is reported as current instead of being sent again.
+        """
+        intent = validated_update(payload)
+        def check():
+            with self.database() as connection:
+                actor, grant = self.authorize(connection, session_id, intent, require_grant=False)
+                fingerprint = intent.setdefault("grant_fingerprint", grant["grant_fingerprint"])
+                if fingerprint != grant["grant_fingerprint"]:
+                    raise failure("grant_changed", "QuickBooks was reconnected. Review the customer before retrying.")
+                rows = connection.execute("""SELECT * FROM customer_entity_mappings WHERE company_id=? AND realm_id=? AND environment=?
+                    AND (local_customer_id=? OR provider_id=?)""", (*scope(intent), intent["local_customer_id"], intent["provider_id"])).fetchall()
+                if any(row["local_customer_id"] != intent["local_customer_id"] or row["provider_id"] != intent["provider_id"] for row in rows):
+                    raise failure("identity_conflict", "This customer or QuickBooks ID already belongs to a different saved link.")
+                return actor, grant
+        _, context = check()
+        provider = self.provider_factory(context, check)
+        remote = self.validated_target(provider.read(intent["provider_id"]), intent)
+        current = contact_details(remote)
+        if all(same_detail(current[name], intent["desired"][name]) for name in current):
+            return {"customer": public_customer(remote), "updated": False}
+        if any(not same_detail(current[name], intent["expected"][name]) for name in current):
+            raise failure("customer_changed", "This customer also changed in QuickBooks. Choose which details to keep.")
+        def dispatch():
+            actor, _ = check()
+            with self.database() as connection:
+                self.audit(actor["email"], "dispatch-update", "customer", intent["provider_id"], connection=connection)
+        remote = self.validated_target(provider.update(update_payload(remote, intent["changed"]), dispatch), intent)
+        saved = contact_details(remote)
+        if any(not same_detail(saved[name], intent["desired"][name]) for name in saved):
+            raise failure("provider_unconfirmed", "QuickBooks did not confirm the updated customer details. Review the customer in QuickBooks.", 502)
+        actor, _ = check()
+        with self.database() as connection:
+            self.audit(actor["email"], "confirm-update", "customer", intent["provider_id"], connection=connection)
+        return {"customer": public_customer(remote), "updated": True}
+
+    def validated_target(self, remote, intent):
+        remote = validated_remote(remote)
+        if remote["Id"] != intent["provider_id"]:
+            raise failure("identity_conflict", "QuickBooks returned a different customer identity.")
+        if remote["Active"] is not True:
+            raise failure("inactive_customer", "This QuickBooks customer is inactive. Review it in QuickBooks.")
+        if remote.get("Notes", "").startswith("GunnAireCustomerID:") and remote["Notes"] != lineage(intent["local_customer_id"]):
+            raise failure("identity_conflict", "This QuickBooks customer belongs to another local record.")
+        return remote
 
     def list_for_customer(self, session_id, company_id, customer_id):
         company_id, customer_id = canonical_uuid(company_id), canonical_uuid(customer_id)

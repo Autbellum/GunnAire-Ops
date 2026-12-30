@@ -65,6 +65,21 @@ class CustomerPublicationTests(unittest.TestCase):
                 remote = {"Id": "qbo-customer", "SyncToken": "0", "Active": True, **copy.deepcopy(payload)}
                 fixture.remotes = [remote]
                 return fixture.after_write(copy.deepcopy(remote))
+
+            def update(self, payload, before_send):
+                fixture.before_write()
+                before_send()
+                fixture.writes.append((copy.deepcopy(payload), None))
+                remote = next(value for value in fixture.remotes if value["Id"] == payload["Id"])
+                if remote["SyncToken"] != payload["SyncToken"]:
+                    raise customer.failure("provider_unavailable", "Fixture stale version.", 502)
+                for key, value in payload.items():
+                    if key == "BillAddr":
+                        remote[key] = {**remote.get(key, {}), **value}
+                    elif key not in ("Id", "SyncToken", "sparse"):
+                        remote[key] = copy.deepcopy(value)
+                remote["SyncToken"] = str(int(remote["SyncToken"]) + 1)
+                return fixture.after_write(copy.deepcopy(remote))
         self.provider_patch = mock.patch.object(backend, "CustomerQBOProvider", Provider)
         self.provider_patch.start()
         self.publisher = customer.CustomerPublisher(backend.db, Provider, backend.encrypt_catalog_payload,
@@ -369,6 +384,104 @@ class CustomerPublicationTests(unittest.TestCase):
             connection.rollback()
             self.assertEqual(connection.execute("SELECT MIN(is_active) FROM users").fetchone()[0], 1)
 
+    # Reviewed contact updates of a customer already linked to QuickBooks.
+
+    DETAILS = {"name": "Taylor Customer", "phone": "(919) 555-0123", "email": "taylor@example.invalid",
+               "address": "42 Fixture Street, Suite 2, Raleigh, NC 27601"}
+
+    def linked(self, **changes):
+        self.remotes = [self.remote(BillAddr={"Id": "9", "Line1": "42 Fixture Street", "Line2": "Suite 2", "City": "Raleigh",
+                                             "CountrySubDivisionCode": "NC", "PostalCode": "27601", "Country": "USA"}, **changes)]
+
+    def update(self, session=None, scope=None, **desired):
+        payload = {**{key: value for key, value in self.payload().items() if key != "customer"}, "providerID": "existing",
+                   "expected": dict(self.DETAILS), "desired": {**self.DETAILS, **desired}, **(scope or {})}
+        return self.publisher.update(session or self.admin, payload)
+
+    def test_update_sends_only_the_changed_detail_at_the_version_read(self):
+        self.linked()
+        result = self.update(phone="919-555-0199")
+        self.assertTrue(result["updated"])
+        self.assertEqual(self.writes[0][0], {"Id": "existing", "SyncToken": "2", "sparse": True,
+                                             "PrimaryPhone": {"FreeFormNumber": "919-555-0199"}})
+        self.assertEqual(result["customer"]["BillAddr"]["City"], "Raleigh")
+
+    def test_update_retry_reads_first_and_never_sends_twice(self):
+        self.linked()
+        self.after_write = mock.Mock(side_effect=TimeoutError())
+        with self.assertRaises(TimeoutError):
+            self.update(phone="919-555-0199")
+        self.assertFalse(self.update(phone="919-555-0199")["updated"])
+        self.assertEqual(len(self.writes), 1)
+
+    def test_update_stops_when_quickbooks_also_changed(self):
+        self.linked(PrimaryEmailAddr={"Address": "new@example.invalid"})
+        self.expect_code("customer_changed", lambda: self.update(phone="919-555-0199"))
+        self.assertFalse(self.writes)
+
+    def test_update_replaces_every_part_of_an_address(self):
+        self.linked()
+        self.update(address="7 Oak Ave, Durham, NC 27701")
+        self.assertEqual(self.writes[0][0]["BillAddr"], {"Line1": "7 Oak Ave", "Line2": "", "City": "Durham",
+                                                         "CountrySubDivisionCode": "NC", "PostalCode": "27701"})
+        self.linked()
+        self.update(address="Rural Route 9 behind the mill")
+        self.assertEqual(customer.single_line_address(self.remotes[0]["BillAddr"]), "Rural Route 9 behind the mill")
+
+    def test_structured_address_always_reads_back_as_written(self):
+        for value in ("7 Oak Ave, Durham, NC 27701", "7 Oak Ave, Apt 3, Durham, NC 27701-1234", "7 oak ave, durham, nc 27701",
+                      "7 Oak Ave Durham NC 27701", "Durham, NC 27701", "1 King St, Toronto, Canada", "7 Oak Ave, Durham, NC 27701, Durham, NC 27701"):
+            for current in (None, {"Line1": "Old", "Line2": "Suite", "City": "Raleigh", "Country": "Canada"}):
+                merged = {**(current or {}), **customer.structured_address(value, current)}
+                with self.subTest(value=value, current=current):
+                    self.assertEqual(customer.single_line_address(merged), value)
+
+    def test_update_without_confirmed_values_is_not_reported_as_saved(self):
+        self.linked()
+        self.after_write = lambda remote: {**remote, "PrimaryPhone": {"FreeFormNumber": "other"}}
+        self.expect_code("provider_unconfirmed", lambda: self.update(phone="919-555-0199"))
+
+    def test_update_rejects_removal_invalid_values_and_extra_fields(self):
+        self.linked()
+        for change in ({"phone": None}, {"address": " "}):
+            self.expect_code("detail_removal", lambda: self.update(**change))
+        for change in ({"email": "bad"}, {"name": "A:B"}, {"phone": "9" * 31}, {"name": "x" * 501}):
+            self.expect_code("invalid_customer", lambda: self.update(**change))
+        for change in ({"Balance": "5"}, {"phone": 5}):
+            self.expect_code("invalid_request", lambda: self.update(**change))
+        self.assertFalse(self.writes)
+
+    def test_update_requires_an_administrator_and_the_original_company(self):
+        self.linked()
+        for role in ("Accounting", "Dispatcher", "Field Technician", "Standard"):
+            self.expect_code("administrator_required", lambda: self.update(self.sessions[role], phone="919-555-0199"))
+        self.expect_code("provider_changed", lambda: self.update(scope={"realmID": "other"}, phone="919-555-0199"))
+        def revoke():
+            with backend.db() as connection:
+                connection.execute("UPDATE users SET role='Standard'")
+        self.before_write = revoke
+        self.expect_code("administrator_required", lambda: self.update(phone="919-555-0199"))
+        self.assertFalse(self.writes)
+
+    def test_update_refuses_another_customers_link_and_inactive_records(self):
+        self.linked(Notes=customer.lineage(str(uuid.uuid4())))
+        self.expect_code("identity_conflict", lambda: self.update(phone="919-555-0199"))
+        self.linked(Active=False)
+        self.expect_code("inactive_customer", lambda: self.update(phone="919-555-0199"))
+        self.linked()
+        with backend.db() as connection:
+            connection.execute("INSERT INTO customer_entity_mappings VALUES (?,?,?,?,?)",
+                               (self.company, "realm", "sandbox", str(uuid.uuid4()), "existing"))
+        self.expect_code("identity_conflict", lambda: self.update(phone="919-555-0199"))
+        self.assertFalse(self.writes)
+
+    def test_a_full_app_address_links_to_the_same_structured_customer(self):
+        self.linked()
+        payload = self.payload()
+        payload["customer"]["BillAddr"] = {"Line1": self.DETAILS["address"]}
+        self.assertEqual(self.publish(payload)["customer"]["Id"], "existing")
+        self.assertFalse(self.writes)
+
     def test_http_contract_scopes_session_list_recovery_and_cancellation(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), backend.GunnAireBackendHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -396,6 +509,13 @@ class CustomerPublicationTests(unittest.TestCase):
             self.assertEqual(request(route, self.payload(), self.tokens["Field Technician"])[0], 403)
             self.assertEqual(request(route, self.payload(), "not-a-session")[0], 401)
             self.assertEqual(len(self.writes), 1)
+            current = {"name": "Taylor Customer", "phone": "(919) 555-0123", "email": "taylor@example.invalid", "address": "42 Fixture Street"}
+            update = {**{key: value for key, value in self.payload().items() if key != "customer"}, "providerID": "qbo-customer",
+                      "expected": current, "desired": {**current, "phone": "919-555-0199"}}
+            status, result = request(route + "/update", update)
+            self.assertEqual((status, result.get("updated")), (200, True), result)
+            self.assertEqual(request(route + "/update", update, self.tokens["Field Technician"])[0], 403)
+            self.assertEqual(request(route + "/update", {})[0], 400)
         finally:
             server.shutdown()
             server.server_close()
