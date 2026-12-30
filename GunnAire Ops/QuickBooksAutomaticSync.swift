@@ -494,10 +494,13 @@ final class QuickBooksAutomaticSync: ObservableObject {
         var agreement = storedAgreement(key)
         agreement.recordAgreement(customers, local: try context.fetch(FetchDescriptor<Customer>()))
         store(agreement, key: key)
+        // Details someone is still typing are not ready to send.
+        var send: QuickBooksCustomerEditDelivery.Send?
+        if !context.hasChanges {
+            send = { try await QuickBooksCustomerUpdate.send($0, workflow: run.workflow) }
+        }
         let delivery = try await QuickBooksCustomerEditDelivery.deliver(selection, agreement: &agreement,
-            check: { try run.check() },
-            // Details someone is still typing are not theirs to send yet.
-            send: context.hasChanges ? nil : { try await QuickBooksCustomerUpdate.send($0, workflow: run.workflow) })
+            check: { try run.check() }, send: send)
         store(agreement, key: key)
         customerDifferences = delivery.conflicts
         return delivery.review
