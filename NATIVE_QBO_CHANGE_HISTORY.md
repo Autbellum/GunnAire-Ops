@@ -63,6 +63,9 @@ The native client:
    Missing baselines, capture issues and unscoped legacy events require review.
    A latest tombstone or same-time conflicting payload stops the shared refresh,
    rather than masquerading as an empty collection or deleting local history.
+   The server projection already leaves out deleted records and superseded
+   same-time versions (see `QBO_SERVER_CHANGE_CAPTURE.md`), so this stop is a
+   guard against an older server, not the normal path.
 5. Rechecks each completed collection using an empty pinned page. Before local
    import, all thirteen collections must have succeeded and their saved server
    revisions are revalidated again. Native role, company and run checks also

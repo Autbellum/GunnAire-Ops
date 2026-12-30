@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS qbo_capture_versions (
 );
 CREATE INDEX IF NOT EXISTS qbo_capture_history ON qbo_capture_versions
  (company_id,realm_id,environment,entity_type,sequence);
+CREATE INDEX IF NOT EXISTS qbo_capture_entity_history ON qbo_capture_versions
+ (company_id,realm_id,environment,entity_type,entity_id,sequence);
 CREATE TABLE IF NOT EXISTS qbo_capture_batches (
  id TEXT PRIMARY KEY, company_id TEXT NOT NULL, realm_id TEXT NOT NULL, environment TEXT NOT NULL,
  entity_type TEXT NOT NULL, revision INTEGER NOT NULL, mode TEXT NOT NULL,
@@ -546,6 +548,19 @@ class ChangeCapture:
                 current = """ AND (provider_updated_at>=? OR entity_id IN (SELECT entity_id FROM qbo_capture_census_members
                     WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=? AND revision=?))"""
                 current_args = (cursor["recovery_barrier"], *scope(intent), intent["entity_type"], cursor["recovery_revision"])
+            # Project only what QuickBooks holds now. QuickBooks never restores
+            # a deleted record, so a record with any stored deletion is no
+            # longer current. An older version that shares its QuickBooks
+            # timestamp with a later capture of the same record is superseded by
+            # it. Both stay stored as history; neither is sent, because the
+            # native client stops the whole sync on a deletion or an equal-time
+            # conflict.
+            current += """ AND NOT EXISTS (SELECT 1 FROM qbo_capture_versions AS other
+                    WHERE other.company_id=qbo_capture_versions.company_id AND other.realm_id=qbo_capture_versions.realm_id
+                    AND other.environment=qbo_capture_versions.environment AND other.entity_type=qbo_capture_versions.entity_type
+                    AND other.entity_id=qbo_capture_versions.entity_id
+                    AND (other.provider_status='deleted' OR (other.sequence>qbo_capture_versions.sequence
+                         AND other.provider_updated_at=qbo_capture_versions.provider_updated_at)))"""
             maximum = connection.execute("""SELECT COALESCE(MAX(sequence),0) FROM qbo_capture_versions
                 WHERE company_id=? AND realm_id=? AND environment=? AND entity_type=?""" + current,
                 (*scope(intent), intent["entity_type"], *current_args)).fetchone()[0]
