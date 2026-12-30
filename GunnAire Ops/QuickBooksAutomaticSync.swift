@@ -43,77 +43,144 @@ nonisolated enum QuickBooksAutomaticSyncPolicy {
     }
 }
 
-/// Decides which customers an unattended refresh may write.
+/// Decides which side's customer details an import may replace.
 ///
-/// The app has no path that publishes an edited name, phone, email or address
-/// of an already linked customer, and a snapshot import replaces all four with
-/// QuickBooks' values. That is a deliberate choice when an administrator
-/// presses Sync, but running it unattended would quietly undo field edits. So
-/// the last values both sides agreed on are remembered as digests, and a
-/// customer edited in the app since then keeps the app's values.
+/// The last details both sides agreed on are remembered as digests. A change
+/// on one side only is carried to the other. A change on both sides, or a
+/// difference with no record of agreement, waits for a person.
 struct QuickBooksCustomerAgreement {
     private(set) var digests: [String: String]
+    /// Edits already reported this session, so they cannot cause a complete
+    /// read on every check.
+    private(set) var held: [String: String]
+    /// The time of each QuickBooks version the app's details just replaced. A
+    /// late change feed may still report it, and must not bring it back.
+    private(set) var replaced: [String: Date]
 
-    init(digests: [String: String] = [:]) { self.digests = digests }
-
-    static func digest(name: String, email: String?, phone: String?, address: String?) -> String {
-        // Length-prefixed so no two field combinations share one encoding.
-        let encoded = [name, email, phone, address].map { value in
-            value.map { "\($0.utf8.count):\($0)" } ?? "-"
-        }.joined(separator: "|")
-        return SHA256.hash(data: Data(encoded.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func digest(_ customer: Customer) -> String {
-        digest(name: customer.name, email: customer.email, phone: customer.phone, address: customer.address)
-    }
-
-    static func digest(_ remote: QuickBooksCustomer) -> String {
-        digest(name: remote.DisplayName, email: remote.PrimaryEmailAddr?.Address,
-               phone: remote.PrimaryPhone?.FreeFormNumber, address: remote.BillAddr?.singleLine)
-    }
-
-    /// Earlier imports saved only the first street line. A customer still
-    /// holding exactly that was never edited and may receive the full address.
-    private static func isEarlierImport(_ customer: Customer, of remote: QuickBooksCustomer) -> Bool {
-        digest(customer) == digest(name: remote.DisplayName, email: remote.PrimaryEmailAddr?.Address,
-                                   phone: remote.PrimaryPhone?.FreeFormNumber, address: remote.BillAddr?.Line1)
+    init(digests: [String: String] = [:], held: [String: String] = [:], replaced: [String: Date] = [:]) {
+        self.digests = digests
+        self.held = held
+        self.replaced = replaced
     }
 
     struct Selection {
-        let importable: [QuickBooksCustomer]
-        let keptLocalCount: Int
+        var importable: [QuickBooksCustomer] = []
+        /// Changed only in the app.
+        var outgoing: [QuickBooksCustomerDifference] = []
+        /// Changed on both sides, or not known to have agreed.
+        var conflicts: [QuickBooksCustomerDifference] = []
+        var keptLocalCount: Int { outgoing.count + conflicts.count }
     }
 
     func select(_ remote: [QuickBooksCustomer], local: [Customer]) -> Selection {
-        let linked = Dictionary(grouping: local) { QuickBooksBillingIdentity.identifier($0.quickBooksID) ?? "" }
-        var importable: [QuickBooksCustomer] = [], kept = 0
+        let linked = Self.linked(local)
+        var selection = Selection()
         for record in remote {
             // New and ambiguous customers go through the importer's own rules.
             guard let matches = linked[record.Id], matches.count == 1 else {
-                importable.append(record)
+                selection.importable.append(record)
                 continue
             }
-            let current = Self.digest(matches[0])
-            if current == Self.digest(record) || current == digests[record.Id] ||
-                Self.isEarlierImport(matches[0], of: record) {
-                importable.append(record)
+            let app = QuickBooksCustomerDetails(matches[0]), quickBooks = QuickBooksCustomerDetails(record)
+            let changedAt = record.MetaData?.lastUpdated
+            if let changedAt, let replacedAt = replaced[record.Id], changedAt <= replacedAt { continue }
+            if app == quickBooks || app.digest == digests[record.Id] || Self.isEarlierImport(app, of: record) {
+                selection.importable.append(record)
+                continue
+            }
+            let difference = QuickBooksCustomerDifference(localID: matches[0].id, remoteID: record.Id,
+                app: app, quickBooks: quickBooks, quickBooksChangedAt: changedAt)
+            if digests[record.Id] == quickBooks.digest, difference.canUpdateQuickBooks {
+                selection.outgoing.append(difference)
             } else {
-                kept += 1
+                selection.conflicts.append(difference)
             }
         }
-        return Selection(importable: importable, keptLocalCount: kept)
+        return selection
+    }
+
+    /// Whether the app holds an edit that has not been sent or reported yet.
+    func hasNewEdits(in local: [Customer]) -> Bool {
+        Self.linked(local).contains { identifier, matches in
+            guard let agreed = digests[identifier], matches.count == 1 else { return false }
+            let current = QuickBooksCustomerDetails(matches[0]).digest
+            return current != agreed && current != held[identifier]
+        }
     }
 
     /// Records agreement only where the saved customer now equals QuickBooks.
     mutating func recordAgreement(_ remote: [QuickBooksCustomer], local: [Customer]) {
-        let linked = Dictionary(grouping: local) { QuickBooksBillingIdentity.identifier($0.quickBooksID) ?? "" }
+        let linked = Self.linked(local)
         for record in remote {
-            let value = Self.digest(record)
+            let details = QuickBooksCustomerDetails(record)
             guard let matches = linked[record.Id], matches.count == 1,
-                  Self.digest(matches[0]) == value else { continue }
-            digests[record.Id] = value
+                  QuickBooksCustomerDetails(matches[0]) == details else { continue }
+            agree(on: details, for: record.Id)
         }
+    }
+
+    mutating func agree(on details: QuickBooksCustomerDetails, for identifier: String) {
+        digests[identifier] = details.digest
+        held[identifier] = nil
+    }
+
+    /// The app's details are now confirmed in QuickBooks.
+    mutating func recordSent(_ difference: QuickBooksCustomerDifference) {
+        agree(on: difference.app, for: difference.remoteID)
+        replaced[difference.remoteID] = difference.quickBooksChangedAt
+    }
+
+    mutating func hold(_ difference: QuickBooksCustomerDifference) {
+        held[difference.remoteID] = difference.app.digest
+    }
+
+    private static func linked(_ local: [Customer]) -> [String: [Customer]] {
+        Dictionary(grouping: local.filter { QuickBooksBillingIdentity.identifier($0.quickBooksID) != nil }) {
+            QuickBooksBillingIdentity.identifier($0.quickBooksID) ?? ""
+        }
+    }
+
+    /// Earlier imports saved only the first street line. A customer still
+    /// holding exactly that was never edited and may receive the full address.
+    private static func isEarlierImport(_ app: QuickBooksCustomerDetails, of remote: QuickBooksCustomer) -> Bool {
+        app == QuickBooksCustomerDetails(name: remote.DisplayName, phone: remote.PrimaryPhone?.FreeFormNumber,
+                                         email: remote.PrimaryEmailAddr?.Address, address: remote.BillAddr?.Line1)
+    }
+}
+
+/// Sends app-only edits after an import and collects what needs a person.
+@MainActor
+enum QuickBooksCustomerEditDelivery {
+    typealias Send = (QuickBooksCustomerDifference) async throws -> Void
+
+    static func deliver(_ selection: QuickBooksCustomerAgreement.Selection, agreement: inout QuickBooksCustomerAgreement,
+                        check: () throws -> Void, send: Send?) async throws
+        -> (conflicts: [QuickBooksCustomerDifference], review: [String]) {
+        var review: [String] = []
+        for conflict in selection.conflicts { agreement.hold(conflict) }
+        if !selection.conflicts.isEmpty {
+            review.append("\(selection.conflicts.count) customer(s) have different details in the app and in QuickBooks. Neither was replaced. Review Customer Differences to choose.")
+        }
+        guard let send else {
+            if !selection.outgoing.isEmpty {
+                review.append("\(selection.outgoing.count) customer edit(s) have not been sent to QuickBooks.")
+            }
+            return (selection.conflicts, review)
+        }
+        for edit in selection.outgoing {
+            try check()
+            do {
+                try await send(edit)
+                agreement.recordSent(edit)
+            } catch let error as QuickBooksCustomerUpdateError {
+                try check()
+                if error.waitsForReview { agreement.hold(edit) }
+                review.append("\(edit.app.name): \(error.localizedDescription)")
+                // One outage would fail every remaining edit the same way.
+                if error == .unavailable { break }
+            }
+        }
+        return (selection.conflicts, review)
     }
 }
 
@@ -126,6 +193,7 @@ enum QuickBooksAutomaticRefresh {
         let history: History
         let agreement: QuickBooksCustomerAgreement
         let reviewMessage: String?
+        let conflicts: [QuickBooksCustomerDifference]
     }
 
     enum Outcome {
@@ -147,10 +215,12 @@ enum QuickBooksAutomaticRefresh {
         applied: History?,
         agreement: QuickBooksCustomerAgreement,
         isBusy: () -> Bool = { false },
+        sendCustomerEdit: QuickBooksCustomerEditDelivery.Send? = nil,
         pause: () async throws -> Void = { try await Task.sleep(for: quietPause) }
     ) async throws -> Outcome {
         guard let history = syncRun.sharedHistory else { throw QuickBooksChangeHistoryError.unavailable }
-        if let applied, try await isUnchanged(history, since: applied) { return .unchanged }
+        if let applied, !agreement.hasNewEdits(in: try context.fetch(FetchDescriptor<Customer>())),
+           try await isUnchanged(history, since: applied) { return .unchanged }
 
         func read<T: Decodable>(_ entity: QuickBooksChangeEntity, _ type: T.Type) async throws -> [T] {
             let records: [T] = try await syncRun.receiveResource(id: entity.resourceID) { completion in
@@ -177,6 +247,7 @@ enum QuickBooksAutomaticRefresh {
 
         var review: [String] = []
         var updatedAgreement = agreement
+        var selection = QuickBooksCustomerAgreement.Selection()
         var pauses = 0
         while true {
             while context.hasChanges || isBusy() {
@@ -191,7 +262,7 @@ enum QuickBooksAutomaticRefresh {
             // Someone may have started editing while the history was rechecked.
             guard !context.hasChanges, !isBusy() else { continue }
             try syncRun.commit {
-                let selection = agreement.select(customers, local: try context.fetch(FetchDescriptor<Customer>()))
+                selection = agreement.select(customers, local: try context.fetch(FetchDescriptor<Customer>()))
                 do {
                     try QuickBooksLocalSync.importSnapshot(customers: selection.importable, items: items,
                         estimates: estimates, invoices: invoices, payments: payments, vendors: vendors,
@@ -201,12 +272,13 @@ enum QuickBooksAutomaticRefresh {
                     review.append(partial.localizedDescription)
                 }
                 updatedAgreement.recordAgreement(customers, local: try context.fetch(FetchDescriptor<Customer>()))
-                if selection.keptLocalCount > 0 {
-                    review.append("\(selection.keptLocalCount) customer(s) have different contact details in the app and in QuickBooks. The app's details were kept. Sync All replaces them with QuickBooks' details.")
-                }
             }
             break
         }
+
+        let delivery = try await QuickBooksCustomerEditDelivery.deliver(selection, agreement: &updatedAgreement,
+            check: { try syncRun.check() }, send: sendCustomerEdit)
+        review += delivery.review
 
         let affected = Set(invoices.map(\.Id)).union(payments.flatMap {
             QuickBooksPaymentAllocation.amountsByInvoiceID(for: $0).keys
@@ -217,7 +289,7 @@ enum QuickBooksAutomaticRefresh {
             review.append("\(pendingChecks) saved invoice accounting check(s) still need review.")
         }
         return .imported(Imported(history: history.verifiedStates(), agreement: updatedAgreement,
-            reviewMessage: review.isEmpty ? nil : review.joined(separator: "\n")))
+            reviewMessage: review.isEmpty ? nil : review.joined(separator: "\n"), conflicts: delivery.conflicts))
     }
 
     private static func isUnchanged(_ history: QuickBooksChangeHistoryClient, since applied: History) async throws -> Bool {
@@ -257,6 +329,9 @@ final class QuickBooksAutomaticSync: ObservableObject {
         }
     }
 
+    /// Customers changed in both places, waiting for a person to choose.
+    @Published private(set) var customerDifferences: [QuickBooksCustomerDifference] = []
+
     private static let disabledKey = "QuickBooksAutomaticSyncDisabledOnThisDevice"
     private let lifecycle = QuickBooksSyncLifecycle()
     private var task: Task<Void, Never>?
@@ -265,6 +340,9 @@ final class QuickBooksAutomaticSync: ObservableObject {
     private var applied: QuickBooksAutomaticRefresh.History?
     private var completeReadAt: Date?
     private var reviewMessage: String?
+    private var heldCustomerEdits: [String: String] = [:]
+    private var replacedCustomerVersions: [String: Date] = [:]
+    private var isRequested = false
     private var lastFinishedAt: Date?
     private var retryAfter: Date?
     private var failures = 0
@@ -334,7 +412,7 @@ final class QuickBooksAutomaticSync: ObservableObject {
             reviewMessage = nil
         }
         let lastCompleted = [lastFinishedAt, confirmed].compactMap { $0 }.max()
-        guard QuickBooksAutomaticSyncPolicy.isDue(now: now, lastCompleted: lastCompleted,
+        guard QuickBooksAutomaticSyncPolicy.isDue(now: now, lastCompleted: isRequested ? nil : lastCompleted,
                                                   retryAfter: retryAfter, stagger: stagger)
         else { return }
 
@@ -353,8 +431,8 @@ final class QuickBooksAutomaticSync: ObservableObject {
             now >= $0 && now.timeIntervalSince($0) < QuickBooksAutomaticSyncPolicy.completeReadInterval
         } ?? false
         let comparison = mayCompare ? applied : nil
-        let agreement = QuickBooksCustomerAgreement(
-            digests: UserDefaults.standard.dictionary(forKey: Self.agreementKey(key)) as? [String: String] ?? [:])
+        let agreement = storedAgreement(key)
+        isRequested = false
         status = .running
         beginBackgroundTime()
         task = Task { @MainActor in
@@ -367,7 +445,8 @@ final class QuickBooksAutomaticSync: ObservableObject {
                     guard await api.refreshSessionIfPossible() else { throw QuickBooksDataAPI.QBError.unauthorized }
                     try run.check()
                     return try await QuickBooksAutomaticRefresh.run(run, context: context, applied: comparison,
-                        agreement: agreement, isBusy: { AutomaticOutboundSync.shared.isPublishing })
+                        agreement: agreement, isBusy: { AutomaticOutboundSync.shared.isPublishing },
+                        sendCustomerEdit: { try await QuickBooksCustomerUpdate.send($0, workflow: run.workflow) })
                 }
                 guard lifecycle.finish(run) else { status = isEnabled ? .waiting : .off; return }
                 recordSuccess(outcome, key: key)
@@ -381,6 +460,84 @@ final class QuickBooksAutomaticSync: ObservableObject {
 
     private static func agreementKey(_ scopeKey: String) -> String { "\(scopeKey).customerAgreement" }
 
+    private func storedAgreement(_ key: String) -> QuickBooksCustomerAgreement {
+        .init(digests: UserDefaults.standard.dictionary(forKey: Self.agreementKey(key)) as? [String: String] ?? [:],
+              held: heldCustomerEdits, replaced: replacedCustomerVersions)
+    }
+
+    private func store(_ agreement: QuickBooksCustomerAgreement, key: String) {
+        UserDefaults.standard.set(agreement.digests, forKey: Self.agreementKey(key))
+        heldCustomerEdits = agreement.held
+        replacedCustomerVersions = agreement.replaced
+    }
+
+    // MARK: - Customer details
+
+    /// Checks at the next opportunity instead of waiting for the interval.
+    func requestSync() { isRequested = true }
+
+    /// What a requested import may replace. Without a verified QuickBooks
+    /// scope there is no record of agreement, so differences are kept.
+    func customerSelection(_ customers: [QuickBooksCustomer], context: ModelContext) throws -> QuickBooksCustomerAgreement.Selection {
+        let key = try QuickBooksDataAPI.shared.captureWorkspaceWorkflow().successfulSyncDateKey
+        if let key { adopt(key) }
+        return (key.map(storedAgreement) ?? .init()).select(customers, local: try context.fetch(FetchDescriptor<Customer>()))
+    }
+
+    /// Completes a requested import: records what now agrees, sends app-only
+    /// edits and lists the customers that need a choice.
+    func finishRequestedImport(_ customers: [QuickBooksCustomer], selection: QuickBooksCustomerAgreement.Selection,
+                               run: QuickBooksSyncRun, context: ModelContext) async throws -> [String] {
+        try run.check()
+        guard let key = run.workflow.successfulSyncDateKey else { return [] }
+        adopt(key)
+        var agreement = storedAgreement(key)
+        agreement.recordAgreement(customers, local: try context.fetch(FetchDescriptor<Customer>()))
+        store(agreement, key: key)
+        let delivery = try await QuickBooksCustomerEditDelivery.deliver(selection, agreement: &agreement,
+            check: { try run.check() },
+            // Details someone is still typing are not theirs to send yet.
+            send: context.hasChanges ? nil : { try await QuickBooksCustomerUpdate.send($0, workflow: run.workflow) })
+        store(agreement, key: key)
+        customerDifferences = delivery.conflicts
+        return delivery.review
+    }
+
+    /// Applies one person's choice, then checks everything again.
+    func resolve(_ difference: QuickBooksCustomerDifference, keepsApp: Bool) async throws {
+        guard let context = CompanyWorkspaceAccessController.shared.authorizedContainer?.mainContext else {
+            throw QuickBooksCustomerUpdateError.accessRequired
+        }
+        try QuickBooksSyncAccessPolicy.validate(context: context)
+        let owner = "CustomerDifference"
+        setHold(owner, true)
+        defer { setHold(owner, false) }
+        await yieldToForegroundWork()
+        let workflow = try QuickBooksDataAPI.shared.captureWorkspaceWorkflow()
+        guard let key = workflow.successfulSyncDateKey else { throw QuickBooksCustomerUpdateError.accessRequired }
+        // Differences listed for another company were cleared with its scope.
+        guard key == scopeKey, customerDifferences.contains(difference) else { throw QuickBooksCustomerUpdateError.localChanged }
+        if keepsApp {
+            let current = try context.fetch(FetchDescriptor<Customer>()).filter { $0.id == difference.localID }
+            guard current.count == 1, QuickBooksCustomerDetails(current[0]) == difference.app else {
+                throw QuickBooksCustomerUpdateError.localChanged
+            }
+            try await workflow.perform { _ in try await QuickBooksCustomerUpdate.send(difference, workflow: workflow) }
+        } else {
+            try QuickBooksCustomerUpdate.keepQuickBooks(difference, context: context)
+        }
+        var agreement = storedAgreement(key)
+        if keepsApp {
+            agreement.recordSent(difference)
+        } else {
+            agreement.agree(on: difference.quickBooks, for: difference.remoteID)
+        }
+        store(agreement, key: key)
+        customerDifferences.removeAll { $0.id == difference.id }
+        applied = nil
+        requestSync()
+    }
+
     /// A different company or QuickBooks connection inherits nothing.
     private func adopt(_ key: String) {
         guard scopeKey != key else { return }
@@ -391,6 +548,9 @@ final class QuickBooksAutomaticSync: ObservableObject {
         lastFinishedAt = nil
         retryAfter = nil
         failures = 0
+        heldCustomerEdits = [:]
+        replacedCustomerVersions = [:]
+        customerDifferences = []
         lastConfirmedAt = nil
         status = .waiting
     }
@@ -401,7 +561,8 @@ final class QuickBooksAutomaticSync: ObservableObject {
             applied = imported.history
             completeReadAt = now
             reviewMessage = imported.reviewMessage
-            UserDefaults.standard.set(imported.agreement.digests, forKey: Self.agreementKey(key))
+            store(imported.agreement, key: key)
+            customerDifferences = imported.conflicts
         }
         lastFinishedAt = now
         stagger = Double.random(in: 0...QuickBooksAutomaticSyncPolicy.maximumStagger)
@@ -497,6 +658,7 @@ struct QuickBooksAutomaticSyncPrecedenceModifier: ViewModifier {
 /// The automatic sync line in QuickBooks Management's Sync Health section.
 struct QuickBooksAutomaticSyncStatusRow: View {
     @ObservedObject private var automaticSync = QuickBooksAutomaticSync.shared
+    @State private var showingDifferences = false
 
     var body: some View {
         Toggle("Sync Automatically on This Device", isOn: $automaticSync.isEnabled)
@@ -507,6 +669,11 @@ struct QuickBooksAutomaticSyncStatusRow: View {
             Text(detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+        if !automaticSync.customerDifferences.isEmpty {
+            Button("Review Customer Differences (\(automaticSync.customerDifferences.count))") { showingDifferences = true }
+                .accessibilityIdentifier("ReviewCustomerDifferences")
+                .sheet(isPresented: $showingDifferences) { QuickBooksCustomerDifferencesView() }
         }
     }
 }

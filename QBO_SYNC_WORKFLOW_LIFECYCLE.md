@@ -164,16 +164,26 @@ QuickBooks Management or pressing Sync All. It is app code only.
 - When every collection's connection, last sequence and version count match the
   last import in this app launch, nothing is downloaded or imported. A complete
   read happens at least once a day and after every launch.
-- It only reads from QuickBooks. Pending attachment uploads, stored cards,
+- Apart from the customer edits described below, it only reads from QuickBooks.
+  Pending attachment uploads, stored cards,
   accounting defaults and change-alert handling stay with the existing paths.
 - It waits up to about ten minutes for unsaved edits and publications to finish,
   then rechecks the history before saving.
 - Sync All, catalog actions, publishing and emailing on the QuickBooks screen,
   and the invoice picker's catalog refresh, stop it and go first.
-- A customer whose name, email, phone or address was edited in the app keeps the
-  app's values and is counted for review. Sync All still replaces them with
-  QuickBooks' values, as before. Digests of the last agreed values are stored in
-  UserDefaults for each company connection; no contact details are.
+- Customer name, phone, email and address follow the side that changed, for
+  automatic sync, Sync All and the invoice screen's refresh alike:
+  - changed only in QuickBooks: imported;
+  - changed only in the app: sent to QuickBooks through the company server;
+  - changed on both, or no record that they ever agreed: neither is replaced.
+    **Sync Health → Review Customer Differences** shows both versions, when each
+    changed if known, and waits for a person to choose.
+  A phone, email or address removed in the app is also left for review, because
+  the server never removes a detail in QuickBooks.
+- Digests of the last agreed values are stored in UserDefaults on each device for
+  each company connection; no contact details are. A new device therefore reviews
+  existing differences instead of guessing. App edit times are also per device
+  and are only shown, never used to decide.
 - Sync Health shows its status and a switch for the current device.
 
 Limits: nothing refreshes while the app is closed. Two devices on one Apple

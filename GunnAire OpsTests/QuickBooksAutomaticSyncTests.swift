@@ -209,9 +209,9 @@ struct QuickBooksAutomaticSyncTests {
         #expect(try context.fetch(FetchDescriptor<Customer>()).map(\.name) == ["Being typed"])
     }
 
-    /// Pins both behaviors: a requested import still replaces contact details
-    /// with QuickBooks' values, and an unattended one keeps an app edit.
-    @Test func automaticSyncKeepsAnEditedCustomerThatManualSyncReplaces() async throws {
+    /// Previously a requested import replaced app edits and an unattended one
+    /// only kept them. Now an app-only edit is sent, once.
+    @Test func anAppOnlyEditIsSentToQuickBooksOnce() async throws {
         let server = Server(scope), lifecycle = QuickBooksSyncLifecycle(), context = try context()
         server.records[.customer] = [customer("Fixture Customer", phone: "555-0100")]
         let first = try imported(try await QuickBooksAutomaticRefresh.run(try begin(server, lifecycle),
@@ -220,16 +220,85 @@ struct QuickBooksAutomaticSyncTests {
         saved.phone = "555-0199"
         try context.save()
 
+        var sent: [QuickBooksCustomerDifference] = []
+        // An unsent edit is noticed even though QuickBooks has not changed.
         let second = try imported(try await QuickBooksAutomaticRefresh.run(try begin(server, lifecycle),
-            context: context, applied: nil, agreement: first.agreement))
-        #expect(saved.phone == "555-0199")
-        #expect(second.reviewMessage != nil)
+            context: context, applied: first.history, agreement: first.agreement, sendCustomerEdit: { sent.append($0) }))
+        #expect(sent.map(\.app.phone) == ["555-0199"] && sent.map(\.quickBooks.phone) == ["555-0100"])
+        #expect(second.reviewMessage == nil && second.conflicts.isEmpty)
 
+        // The feed still reports the replaced version: it stays replaced.
+        let third = try imported(try await QuickBooksAutomaticRefresh.run(try begin(server, lifecycle),
+            context: context, applied: nil, agreement: second.agreement, sendCustomerEdit: { sent.append($0) }))
+        #expect(saved.phone == "555-0199" && sent.count == 1 && third.conflicts.isEmpty)
+    }
+
+    @Test func aCustomerChangedOnBothSidesWaitsForAChoice() async throws {
+        let server = Server(scope), lifecycle = QuickBooksSyncLifecycle(), context = try context()
+        server.records[.customer] = [customer("Fixture Customer", phone: "555-0100")]
+        let first = try imported(try await QuickBooksAutomaticRefresh.run(try begin(server, lifecycle),
+            context: context, applied: nil, agreement: .init()))
+        let saved = try #require(try context.fetch(FetchDescriptor<Customer>()).first)
+        saved.phone = "555-0199"
+        try context.save()
+        server.records[.customer]?.append(customer("Fixture Customer", phone: "555-0111"))
+
+        let second = try imported(try await QuickBooksAutomaticRefresh.run(try begin(server, lifecycle),
+            context: context, applied: first.history, agreement: first.agreement,
+            sendCustomerEdit: { _ in Issue.record("A conflict was sent without a choice") }))
+        let conflict = try #require(second.conflicts.first)
+        #expect(saved.phone == "555-0199" && conflict.quickBooks.phone == "555-0111")
+        #expect(second.reviewMessage != nil)
+        // A reported conflict does not force a complete read on every check.
+        #expect(!second.agreement.hasNewEdits(in: [saved]))
+
+        try QuickBooksCustomerUpdate.keepQuickBooks(conflict, context: context)
+        #expect(saved.phone == "555-0111")
+        // The same choice cannot be applied to details that have since moved on.
+        #expect(throws: QuickBooksCustomerUpdateError.localChanged) {
+            try QuickBooksCustomerUpdate.keepQuickBooks(conflict, context: context)
+        }
+    }
+
+    @Test func aFailedChoiceRestoresTheAppsDetails() throws {
+        struct SaveFailure: Error {}
+        let context = try context()
+        let local = Customer(quickBooksID: "C1", name: "Fixture Customer", phone: "555-0199")
+        context.insert(local)
+        try context.save()
+        let difference = QuickBooksCustomerDifference(localID: local.id, remoteID: "C1", app: .init(local),
+            quickBooks: .init(name: "Other", phone: nil, email: nil, address: nil), quickBooksChangedAt: nil)
+        #expect(throws: SaveFailure.self) {
+            try QuickBooksCustomerUpdate.keepQuickBooks(difference, context: context, save: { _ in throw SaveFailure() })
+        }
+        #expect(local.name == "Fixture Customer" && local.phone == "555-0199")
+    }
+
+    @Test func undeliveredEditsAreReportedAndNeverRecordedAsAgreed() async throws {
+        let edits = ["C1", "C2"].map { id in
+            QuickBooksCustomerDifference(localID: UUID(), remoteID: id,
+                app: .init(name: "Fixture", phone: "555-0199", email: nil, address: nil),
+                quickBooks: .init(name: "Fixture", phone: "555-0100", email: nil, address: nil), quickBooksChangedAt: nil)
+        }
+        let failures: [(QuickBooksCustomerUpdateError, Int)] = [(.unavailable, 1), (.changed, 2), (.rejected, 2)]
+        for (error, attempts) in failures {
+            var agreement = QuickBooksCustomerAgreement(), calls = 0
+            let result = try await QuickBooksCustomerEditDelivery.deliver(.init(outgoing: edits), agreement: &agreement,
+                check: {}, send: { _ in calls += 1; throw error })
+            #expect(calls == attempts && result.review.count == attempts)
+            #expect(agreement.digests.isEmpty)
+        }
+    }
+
+    @Test func removingADetailIsLeftForAPersonInQuickBooks() {
+        let local = Customer(quickBooksID: "C1", name: "Fixture Customer")
         let remote = QuickBooksCustomer(Id: "C1", DisplayName: "Fixture Customer",
             PrimaryPhone: .init(FreeFormNumber: "555-0100"), PrimaryEmailAddr: nil, BillAddr: nil)
-        try QuickBooksLocalSync.importSnapshot(customers: [remote], items: [], estimates: [], invoices: [],
-            payments: [], vendors: [], into: context)
-        #expect(saved.phone == "555-0100")
+        var agreement = QuickBooksCustomerAgreement()
+        agreement.agree(on: .init(remote), for: "C1")
+        let selection = agreement.select([remote], local: [local])
+        #expect(selection.outgoing.isEmpty && selection.conflicts.count == 1)
+        #expect(selection.conflicts.first?.canUpdateQuickBooks == false)
     }
 
     @Test func quickBooksChangeReachesACustomerNobodyEditedInTheApp() throws {

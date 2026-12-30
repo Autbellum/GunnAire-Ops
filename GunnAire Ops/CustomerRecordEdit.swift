@@ -36,6 +36,7 @@ struct CustomerRecordEdit {
     func save(to customer: Customer, updating location: CustomerServiceLocation?, context: ModelContext,
               now: Date = Date(), save: (ModelContext) throws -> Void = { try $0.save() }) throws {
         let previous = Self(customer)
+        let previousDetails = QuickBooksCustomerDetails(customer)
         let previousConsentDate = customer.communicationConsentUpdatedAt
         let previousLocation = location.map { ($0.address, $0.updatedAt) }
         apply(to: customer)
@@ -53,6 +54,10 @@ struct CustomerRecordEdit {
                 (location.address, location.updatedAt) = previousLocation
             }
             throw error
+        }
+        if QuickBooksCustomerDetails(customer) != previousDetails {
+            CustomerDetailEditTimes.record(customer.id, at: now)
+            QuickBooksAutomaticSync.shared.requestSync()
         }
     }
 

@@ -5624,11 +5624,16 @@ struct QuickBooksManagementView: View {
 
         var completedFailures = failures
         let successfulResources = syncRun.successfulResourceIDs
+        let receivedCustomers = QuickBooksSnapshotImportPolicy.records(customers, resource: "customers",
+            successfulResourceIDs: successfulResources)
+        var customerSelection: QuickBooksCustomerAgreement.Selection?
         do {
             let catalogHistory = try await syncRun.prepareLocalImport()
             try syncRun.commit {
+                let selection = try QuickBooksAutomaticSync.shared.customerSelection(receivedCustomers, context: context)
+                customerSelection = selection
                 try QuickBooksLocalSync.importSnapshot(
-                    customers: QuickBooksSnapshotImportPolicy.records(customers, resource: "customers", successfulResourceIDs: successfulResources),
+                    customers: selection.importable,
                     items: QuickBooksSnapshotImportPolicy.records(items, resource: "catalog", successfulResourceIDs: successfulResources),
                     estimates: QuickBooksSnapshotImportPolicy.records(estimates, resource: "estimates", successfulResourceIDs: successfulResources),
                     invoices: QuickBooksSnapshotImportPolicy.records(invoices, resource: "invoices", successfulResourceIDs: successfulResources),
@@ -5644,6 +5649,10 @@ struct QuickBooksManagementView: View {
         } catch {
             try syncRun.check()
             completedFailures.append("Local app sync: \(error.localizedDescription)")
+        }
+        if let customerSelection {
+            completedFailures += try await QuickBooksAutomaticSync.shared.finishRequestedImport(
+                receivedCustomers, selection: customerSelection, run: syncRun, context: context)
         }
 
         // Bulk Invoice/Payment pages cannot replace a scoped saved observation.

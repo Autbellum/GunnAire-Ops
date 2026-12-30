@@ -3230,9 +3230,19 @@ struct QuickBooksCustomer: Codable, Identifiable {
     let PrimaryEmailAddr: QuickBooksEmailAddress?
     let BillAddr: QuickBooksAddress?
     var Active: Bool? = nil
+    var MetaData: QuickBooksRecordTimes? = nil
 
     var id: String { Id }
     var reference: QuickBooksReference { QuickBooksReference(value: Id, name: DisplayName) }
+}
+
+struct QuickBooksRecordTimes: Codable {
+    let LastUpdatedTime: String?
+
+    var lastUpdated: Date? {
+        guard let LastUpdatedTime, let time = try? QuickBooksHistoryTimestamp(LastUpdatedTime) else { return nil }
+        return Date(timeIntervalSince1970: Double(time.seconds) + Double(time.microseconds) / 1_000_000)
+    }
 }
 
 struct QuickBooksCustomerCreate: Codable {

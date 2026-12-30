@@ -10060,10 +10060,14 @@ GunnAire
         let trimmedAddress = customerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let selectedCustomer {
+            let previousDetails = QuickBooksCustomerDetails(selectedCustomer)
             selectedCustomer.name = trimmedName
             selectedCustomer.phone = trimmedPhone.isEmpty ? nil : trimmedPhone
             selectedCustomer.email = trimmedEmail.isEmpty ? nil : trimmedEmail
             selectedCustomer.address = trimmedAddress.isEmpty ? nil : trimmedAddress
+            if QuickBooksCustomerDetails(selectedCustomer) != previousDetails {
+                CustomerDetailEditTimes.record(selectedCustomer.id)
+            }
             return selectedCustomer
         }
 
