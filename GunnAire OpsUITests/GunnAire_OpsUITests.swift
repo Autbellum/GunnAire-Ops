@@ -233,6 +233,7 @@ final class GunnAire_OpsUITests: XCTestCase {
         field.typeText(replacement)
     }
 
+    @MainActor
     private func replaceInventoryQuantityText(
         _ app: XCUIApplication,
         _ field: XCUIElement,
