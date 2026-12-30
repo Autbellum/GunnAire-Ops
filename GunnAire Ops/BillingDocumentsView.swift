@@ -8225,8 +8225,11 @@ GunnAire
             billingSyncLifecycles["catalog-refresh"] = owner
             isImportingQuickBooksItems = true
             actionMessage = "Refreshing the company catalog…"
+            let hold = "catalog-refresh-\(run.id)"
+            QuickBooksAutomaticSync.shared.setHold(hold, true)
             Task { @MainActor in
                 defer {
+                    QuickBooksAutomaticSync.shared.setHold(hold, false)
                     owner.finish(run)
                     if billingSyncLifecycles["catalog-refresh"] === owner {
                         billingSyncLifecycles.removeValue(forKey: "catalog-refresh")
@@ -8234,6 +8237,7 @@ GunnAire
                     }
                 }
                 do {
+                    await QuickBooksAutomaticSync.shared.yieldToForegroundWork()
                     let records: [QuickBooksItem] = try await run.receiveResource(id: "catalog", fetch: liveAPI.fetchItems)
                     try run.markSucceeded("catalog")
                     let history = try await run.prepareCatalogImport()

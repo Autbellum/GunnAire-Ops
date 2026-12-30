@@ -1966,6 +1966,7 @@ struct QuickBooksManagementView: View {
                             title: "Last Successful Sync",
                             value: lastSuccessfulSyncAt?.formatted(date: .abbreviated, time: .shortened) ?? "Not yet"
                         )
+                        QuickBooksAutomaticSyncStatusRow()
                         connectionRow(
                             title: "Token Expires",
                             value: quickBooksDataAPI.tokenExpiration?.formatted(date: .abbreviated, time: .shortened) ?? "No active token"
@@ -3504,6 +3505,9 @@ struct QuickBooksManagementView: View {
                         onConfirm: confirmCatalogPublication
                     )
                 )
+                .modifier(QuickBooksAutomaticSyncPrecedenceModifier(isWorking: isUsingQuickBooks) {
+                    lastSuccessfulSyncAt = $0
+                })
                 .onAppear {
                     catalogVisit = UUID()
                     catalogVisible = true
@@ -3578,6 +3582,14 @@ struct QuickBooksManagementView: View {
         }
     }
 
+    /// Automatic sync waits while this screen reads from or writes to QuickBooks.
+    private var isUsingQuickBooks: Bool {
+        isLoading || activeEmailEstimateID != nil || activeEmailInvoiceID != nil ||
+            activeLocalEstimatePublicationID != nil || activeLocalInvoicePublicationID != nil ||
+            activePricebookReviewID != nil || activeCatalogPublicationID != nil ||
+            activeCatalogReconciliationID != nil
+    }
+
     private func syncAllQuickBooksData() {
         guard catalogLifecycle.activeID == nil, catalogTask == nil else {
             statusMessage = "Finish the current catalog action before refreshing QuickBooks."
@@ -3631,6 +3643,7 @@ struct QuickBooksManagementView: View {
                 }
             }
             do {
+                await QuickBooksAutomaticSync.shared.yieldToForegroundWork()
                 try await syncRun.perform {
                     let tokenReady = await quickBooksDataAPI.refreshSessionIfPossible()
                     try syncRun.check()
@@ -4255,6 +4268,7 @@ struct QuickBooksManagementView: View {
             return
         }
         // Do not let a simultaneous general import race the reviewed proposal.
+        QuickBooksAutomaticSync.shared.stopCurrentRun()
         let wasRefreshing = isLoading
         syncLifecycle.cancel()
         resourceSyncTask?.cancel()

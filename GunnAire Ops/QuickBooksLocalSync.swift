@@ -12,6 +12,7 @@ enum QuickBooksLocalSync {
         vendors: [QuickBooksVendor],
         into modelContext: ModelContext,
         catalogHistory: QuickBooksCatalogHistoryBatch? = nil,
+        uploadsPendingAttachments: Bool = true,
         saveSnapshot: (ModelContext) throws -> Void = { try $0.save() }
     ) throws {
         // The shared-history import owns one synchronous save. Never roll back
@@ -480,6 +481,8 @@ enum QuickBooksLocalSync {
         if !reviewReasons.isEmpty {
             throw QuickBooksBillingImportReview(reasons: reviewReasons.sorted())
         }
+        // An unattended import only reads from QuickBooks.
+        guard uploadsPendingAttachments else { return }
         let syncedEstimates = try modelContext.fetch(FetchDescriptor<Estimate>())
         let syncedInvoices = try modelContext.fetch(FetchDescriptor<Invoice>())
         let syncedServiceCalls = try modelContext.fetch(FetchDescriptor<ServiceCall>())

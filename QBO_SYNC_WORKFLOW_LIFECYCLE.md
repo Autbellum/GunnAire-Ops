@@ -150,6 +150,38 @@ and [backend run](https://github.com/Autbellum/GunnAire-Ops/actions/runs/3409122
 Those results establish the earlier balance/QR checkpoint, not this subsequent
 workflow lifecycle change.
 
+## Automatic sync
+
+QuickBooksAutomaticSync refreshes QuickBooks data without anyone opening
+QuickBooks Management or pressing Sync All. It is app code only.
+
+- It runs while a verified administrator has the app open, on any screen. The
+  first check is 45 seconds after opening. A refresh is due 15 to 20 minutes
+  after the last completed one. Failures retry after 2 minutes, doubling to at
+  most about an hour.
+- It reads all thirteen shared-history collections. Nothing is imported unless
+  every one is complete and revalidated. There is no direct-provider fallback.
+- When every collection's connection, last sequence and version count match the
+  last import in this app launch, nothing is downloaded or imported. A complete
+  read happens at least once a day and after every launch.
+- It only reads from QuickBooks. Pending attachment uploads, stored cards,
+  accounting defaults and change-alert handling stay with the existing paths.
+- It waits up to about ten minutes for unsaved edits and publications to finish,
+  then rechecks the history before saving.
+- Sync All, catalog actions, publishing and emailing on the QuickBooks screen,
+  and the invoice picker's catalog refresh, stop it and go first.
+- A customer whose name, email, phone or address was edited in the app keeps the
+  app's values and is counted for review. Sync All still replaces them with
+  QuickBooks' values, as before. Digests of the last agreed values are stored in
+  UserDefaults for each company connection; no contact details are.
+- Sync Health shows its status and a switch for the current device.
+
+Limits: nothing refreshes while the app is closed. Two devices on one Apple
+account have no shared lock, so both can create the same new QuickBooks record if
+they import it before CloudKit delivers the other's copy. The opening pause and
+random stagger make that less likely but do not prevent it; leaving automatic
+sync on for one device does.
+
 ## Remaining full-goal requirements
 
 Follow-up: Management catalog approval/retry, comparison and both reviewed
