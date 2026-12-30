@@ -311,13 +311,19 @@ class ChangeCaptureServiceTests(unittest.TestCase):
         self.assertEqual([value[0] for value in self.calls][-1], "changes")
         self.assertEqual(len(self.calls), 5)
 
-    def test_deleted_and_late_versions_remain_history_not_financial_mutations(self):
+    def test_deleted_record_stays_history_but_leaves_the_projection(self):
         self.run_capture()
         self.now += timedelta(minutes=1)
         self.changes = [record(when=self.now, deleted=True)]
         result = self.run_capture()
-        self.assertEqual([value["status"] for value in result["versions"]], ["present", "present", "deleted"])
-        self.assertEqual(result["versions"][0]["record"]["UnitPrice"], 125)
+        # All three versions stay stored; none is sent, so the native client
+        # sees the collection exactly as QuickBooks holds it now.
+        self.assertEqual(sorted(row["provider_status"] for row in self.rows("qbo_capture_versions")),
+                         ["deleted", "present", "present"])
+        self.assertEqual(result["versions"], [])
+        self.assertEqual(result["versionCount"], 0)
+        self.assertEqual(result["throughSequence"], 0)
+        self.assertIsNone(result["nextAfterSequence"])
         self.assertEqual(result["applicationState"], "not_applied")
         with backend.db() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM qbo_webhook_events WHERE acknowledged_at IS NOT NULL").fetchone()[0], 0)
@@ -631,22 +637,63 @@ class ChangeCaptureServiceTests(unittest.TestCase):
         self.assertIsNone(later["issueCode"])
         self.assertEqual(sorted(self.full_projection()[1]), ["1", "3", "4"])
 
-    def test_recovery_hides_old_tombstones_absent_from_the_census_but_not_new_deletions(self):
+    def test_recovery_hides_old_tombstones_and_later_deletions(self):
         self.establish_baseline()
         self.now += timedelta(minutes=3)
         self.changes = [record("2", when=self.now, deleted=True)]
         self.run_capture()
-        self.assertEqual(self.full_projection()[1]["2"]["status"], "deleted")
+        self.assertEqual(sorted(self.full_projection()[1]), ["1"])
         self.age_beyond_cdc_window()
         self.census = [record("1", when=self.now - timedelta(days=60), Name="kept", SyncToken="1")]
         self.changes = []
         self.run_capture()
         self.assertEqual(sorted(self.full_projection()[1]), ["1"])
-        # A deletion after the recovery census is still reported for review.
+        # A deletion after the recovery census leaves the projection too.
         self.now += timedelta(minutes=3)
         self.changes = [record("1", when=self.now, deleted=True)]
         self.run_capture()
-        self.assertEqual(self.full_projection()[1]["1"]["status"], "deleted")
+        self.assertEqual(self.full_projection()[1], {})
+
+    def test_projection_sends_no_deletion_and_no_equal_time_conflict(self):
+        self.establish_baseline()
+        self.now += timedelta(minutes=3)
+        same = self.now - timedelta(minutes=1)
+        # Record 1 is captured twice at one QuickBooks time with different
+        # content; record 2 is deleted; record 3 is new and present.
+        self.changes = [record("1", when=same, Name="first read", SyncToken="2"),
+                        record("2", when=self.now, deleted=True),
+                        record("3", when=same, Name="new", SyncToken="0")]
+        self.run_capture()
+        self.now += timedelta(minutes=3)
+        self.changes = [record("1", when=same, Name="second read", SyncToken="2")]
+        self.run_capture()
+        first, latest = self.full_projection()
+        self.assertEqual(sorted(latest), ["1", "3"])
+        self.assertEqual(latest["1"]["record"]["Name"], "second read")
+        self.assertTrue(all(version["status"] == "present" for version in latest.values()))
+        times = {}
+        page, versions = first, list(first["versions"])
+        while page["nextAfterSequence"] is not None:
+            page = self.service.read(self.admin, self.payload(), after=page["nextAfterSequence"],
+                                     through=first["throughSequence"], expected_revision=first["revision"])
+            versions += page["versions"]
+        for version in versions:
+            key = (version["entityID"], version["updatedAt"])
+            self.assertNotIn(key, times, "an equal-time pair would stop the native sync")
+            times[key] = version["payloadSHA256"]
+        stored = [row for row in self.rows("qbo_capture_versions") if row["entity_id"] in ("1", "2")]
+        self.assertGreater(len(stored), len([v for v in versions if v["entityID"] in ("1", "2")]))
+
+    def test_many_deleted_records_keep_page_contract(self):
+        self.census = [record(str(index), when=self.now - timedelta(days=1), SyncToken="1") for index in range(1, 121)]
+        self.changes = []
+        self.run_capture()
+        self.now += timedelta(minutes=3)
+        self.changes = [record(str(index), when=self.now, deleted=True) for index in range(1, 121, 2)]
+        self.run_capture()
+        first, latest = self.full_projection()
+        self.assertEqual(first["versionCount"], 60)
+        self.assertEqual(sorted(latest, key=int), [str(index) for index in range(2, 121, 2)])
 
     def test_unstable_recovery_census_resets_baseline_and_repeats_until_quiet(self):
         self.establish_baseline()
