@@ -302,6 +302,15 @@ struct ContentView: View {
         GunnAireAppIntentRouter.consumePendingRoute()
     }
 
+    private func checkBusinessRoleAgain() {
+        guard !isCheckingBusinessRole else { return }
+        isCheckingBusinessRole = true
+        Task {
+            defer { isCheckingBusinessRole = false }
+            await CompanyWorkspaceAccessController.shared.refresh()
+        }
+    }
+
     private var prefersPersistentSidebar: Bool {
         #if targetEnvironment(macCatalyst)
         true
@@ -324,12 +333,7 @@ struct ContentView: View {
                     Text("Your business permissions could not be confirmed. Your saved work is unchanged. Check again, or ask your administrator to review your access.")
                 } actions: {
                     Button(isCheckingBusinessRole ? "Checking…" : "Check Again") {
-                        guard !isCheckingBusinessRole else { return }
-                        isCheckingBusinessRole = true
-                        Task {
-                            defer { isCheckingBusinessRole = false }
-                            await CompanyWorkspaceAccessController.shared.refresh()
-                        }
+                        checkBusinessRoleAgain()
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(isCheckingBusinessRole)
@@ -474,9 +478,21 @@ struct ContentView: View {
                             .accessibilityIdentifier("SidebarAccountIdentity")
                     }
                     if visible.isEmpty {
-                        Label("Verify business access", systemImage: "person.badge.key")
-                            .font(.footnote)
-                            .foregroundColor(.orange)
+                        Button {
+                            checkBusinessRoleAgain()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(isCheckingBusinessRole ? "Checking business access…" : "Verify business access",
+                                      systemImage: "person.badge.key")
+                                    .foregroundColor(.orange)
+                                Text("Your business permissions could not be confirmed. Tap to check again, or ask your administrator to review your access.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.footnote)
+                        .disabled(isCheckingBusinessRole)
+                        .accessibilityIdentifier("SidebarVerifyBusinessAccess")
                     }
                 }
             }
@@ -2995,6 +3011,8 @@ GunnAire
                                             Label("Add Work Log", systemImage: "plus.circle")
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .tint(Color.brandGold)
+                                        .foregroundStyle(Color.primaryBlack)
                                         .accessibilityIdentifier("AddWorkPerformedLog")
 
                                         Button {
@@ -3017,6 +3035,8 @@ GunnAire
                                                 .frame(maxWidth: .infinity)
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .tint(Color.brandGold)
+                                        .foregroundStyle(Color.primaryBlack)
                                         .accessibilityIdentifier("AddWorkPerformedLog")
 
                                         Button {
@@ -3765,6 +3785,7 @@ GunnAire
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.green)
+                            .foregroundStyle(.white)
 
                             if let reminderEmailURL {
                                 Button {
@@ -5018,10 +5039,7 @@ struct AddServiceCallView: View {
             }
             .disabled(!canManageDispatch || savedCall != nil)
             .safeAreaInset(edge: .top) { confirmationProgress }
-            .scrollContentBackground(.hidden)
-            .background(Color.primaryBlack)
             .navigationTitle("New Service Call")
-            .foregroundColor(Color.brandGold) // Title and labels in gold using Color
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(savedCall == nil ? "Cancel" : "Close") { dismiss() }

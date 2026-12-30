@@ -12116,7 +12116,7 @@ private struct DocumentDiscountSheet: View {
                 }
             }
         }
-        .frame(minWidth: 500, minHeight: 520)
+        .largeScreenSheetFrame(minWidth: 500, minHeight: 520)
     }
 }
 
@@ -12836,7 +12836,7 @@ private struct MaintenanceAgreementBillingSetupSheet: View {
                 }
             }
         }
-        .frame(minWidth: 520, minHeight: 500)
+        .largeScreenSheetFrame(minWidth: 520, minHeight: 500)
     }
 
     private func save() {
@@ -12954,7 +12954,7 @@ private struct MaintenanceAgreementInvoiceReviewSheet: View {
                 }
             }
         }
-        .frame(minWidth: 520, minHeight: 560)
+        .largeScreenSheetFrame(minWidth: 520, minHeight: 560)
     }
 
     private func createInvoice() {

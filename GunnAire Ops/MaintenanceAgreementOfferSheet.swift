@@ -142,7 +142,7 @@ struct MaintenanceAgreementOfferSheet: View {
                 }
             }
         }
-        .frame(minWidth: 560, minHeight: 650)
+        .largeScreenSheetFrame(minWidth: 560, minHeight: 650)
     }
 
     @ViewBuilder
@@ -590,7 +590,7 @@ struct MaintenanceAgreementApprovalSheet: View {
                 }
             }
         }
-        .frame(minWidth: 540, minHeight: 610)
+        .largeScreenSheetFrame(minWidth: 540, minHeight: 610)
     }
 
     private var hasSignature: Bool {

@@ -70,7 +70,7 @@ struct WorkPerformedLogComposer: View {
                 }
             }
         }
-        .frame(minWidth: 420, minHeight: 380)
+        .largeScreenSheetFrame(minWidth: 420, minHeight: 380)
     }
 }
 
@@ -170,6 +170,6 @@ struct CustomerWorkSummaryComposer: View {
                 }
             }
         }
-        .frame(minWidth: 460, minHeight: 430)
+        .largeScreenSheetFrame(minWidth: 460, minHeight: 430)
     }
 }

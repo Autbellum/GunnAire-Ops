@@ -47,6 +47,9 @@ class NativeWorkflowShardTests(unittest.TestCase):
             "testScheduledJobOpensHVACSafetyCheckAndReturnsToTheJob",
             "testJobDocumentationOpensHVACSafetyCheckAndReturnsToTheJob",
             "testExpenseJobPickerKeepsPendingCustomerVisibleAndBlocksSubmission",
+            # Swipe Retire, then confirm: the path that quit the app before
+            # the swipe button stopped claiming a destructive role.
+            "testAdministratorCreatesAndRetiresCompactRecurringTechnicianHours",
         ):
             self.assertIn(name, declared)
         self.assertEqual(len(declared), len(set(declared)))

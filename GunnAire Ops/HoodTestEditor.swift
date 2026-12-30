@@ -26,6 +26,17 @@ struct HoodTestEditor: View {
 
     private var unsaved: Bool { saved != nil && draft != saved }
 
+    private func circuitBinding(_ circuit: HoodCircuit) -> Binding<HoodCircuit> {
+        let id = circuit.id
+        return Binding(
+            get: { draft.circuits.first { $0.id == id } ?? circuit },
+            set: { value in
+                guard let index = draft.circuits.firstIndex(where: { $0.id == id }) else { return }
+                draft.circuits[index] = value
+            }
+        )
+    }
+
     var body: some View {
         Form {
             if let job = session?.record.content?.job, !denied {
@@ -54,8 +65,11 @@ struct HoodTestEditor: View {
                 }
                 if state == .editing {
                     details.disabled(conflict)
-                    ForEach($draft.circuits) { $circuit in
-                        HoodCircuitEditor(circuit: $circuit).disabled(conflict)
+                    // Bind by stable ID: a removed fan's editor can still read
+                    // its binding during the removal, and a position-based
+                    // binding would then index past the end of the array.
+                    ForEach(draft.circuits) { circuit in
+                        HoodCircuitEditor(circuit: circuitBinding(circuit)).disabled(conflict)
                     }
                     Section {
                         Menu {

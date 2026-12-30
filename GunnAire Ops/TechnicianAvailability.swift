@@ -670,7 +670,8 @@ struct TechnicianAvailabilityView: View {
                                 ForEach(activeWorkShifts) { shift in
                                     workShiftRow(shift, includesRetirement: false)
                                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                            Button("Retire", role: .destructive) { workShiftToRetire = shift }
+                                            Button("Retire") { workShiftToRetire = shift }
+                                                .tint(.red)
                                         }
                                 }
                             }
@@ -716,7 +717,8 @@ struct TechnicianAvailabilityView: View {
                                     }
                                     .padding(.vertical, 2)
                                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                        Button("Cancel", role: .destructive) { blockToCancel = block }
+                                        Button("Cancel") { blockToCancel = block }
+                                            .tint(.red)
                                     }
                                 }
                             }
