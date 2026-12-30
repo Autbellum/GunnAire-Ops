@@ -32,7 +32,7 @@ extension QuickBooksAddress {
         return isStreetOnly && !first.isEmpty && local.hasPrefix(first + ",")
     }
 
-    private static func clean(_ value: String?) -> String? {
+    nonisolated private static func clean(_ value: String?) -> String? {
         let text = (value ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return text.isEmpty ? nil : text
     }
