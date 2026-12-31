@@ -289,6 +289,23 @@ struct ReceiptsAndBillsView: View {
                             Label(isUploadingReceiptToBackend ? "Uploading Receipt..." : "Upload Receipt to Company Storage", systemImage: "icloud.and.arrow.up")
                         }
                         .disabled(isUploadingReceiptToBackend || receiptURL == nil || !GunnAireBackendService.isConfigured)
+                        Button("Recover Pending Receipt") {
+                            Task { await uploadReceiptToBackend(recoverPending: true) }
+                        }
+                        .disabled(isUploadingReceiptToBackend || !GunnAireBackendService.isConfigured)
+                        Button("Start another receipt upload") {
+                            Task { @MainActor in
+                                do {
+                                    let operation = try GunnAireBackendService.retainingUploadOperation(nil)
+                                    guard let identity = CompanyWorkspaceSession.current else { throw WorkspaceProviderAccessError.unavailable }
+                                    try await ReceiptUploadIntentJournal.device.startNew(scope: ReceiptUploadIntentJournal.scope(origin: identity.backendOrigin, email: identity.email))
+                                    try operation.check()
+                                    receiptURL = nil; receiptImage = nil
+                                    backendUploadMessage = "Select the new receipt. It will be saved as a separate receipt."
+                                } catch { backendUploadMessage = error.localizedDescription }
+                            }
+                        }
+                        .disabled(isUploadingReceiptToBackend)
 
                         if !GunnAireBackendService.isConfigured {
                             Text("Shared receipt storage is not configured yet.")
@@ -831,7 +848,7 @@ struct ReceiptsAndBillsView: View {
             Picker("Job", selection: $newPurchaseOrderServiceCallID) {
                 Text("Stock / no job").tag(UUID?.none)
                 ForEach(serviceCalls) { call in
-                    Text("\(call.customer.name) • \(call.type.displayName)").tag(UUID?.some(call.id))
+                    Text("\(call.customerDisplayName) • \(call.type.displayName)").tag(UUID?.some(call.id))
                 }
             }
 
@@ -1068,7 +1085,7 @@ struct ReceiptsAndBillsView: View {
                             Picker("Job", selection: $inventoryServiceCallID) {
                                 Text("Choose job").tag(UUID?.none)
                                 ForEach(serviceCalls) { call in
-                                    Text("\(call.customer.name) • \(call.type.displayName)").tag(UUID?.some(call.id))
+                                    Text("\(call.customerDisplayName) • \(call.type.displayName)").tag(UUID?.some(call.id))
                                 }
                             }
                         }
@@ -3648,44 +3665,51 @@ private extension ReceiptsAndBillsView {
     }
 
     @MainActor
-    func uploadReceiptToBackend() async {
-        guard let receiptURL else {
-            backendUploadMessage = "Select a receipt first."
-            return
-        }
+    func uploadReceiptToBackend(recoverPending: Bool = false) async {
         guard GunnAireBackendService.isConfigured else {
             backendUploadMessage = "Shared company storage is not configured."
             return
         }
-
         isUploadingReceiptToBackend = true
         defer { isUploadingReceiptToBackend = false }
-
+        var retainedScope: String?
         do {
-            let didStartAccessing = receiptURL.startAccessingSecurityScopedResource()
-            defer {
-                if didStartAccessing {
-                    receiptURL.stopAccessingSecurityScopedResource()
-                }
+            let operation = try GunnAireBackendService.retainingUploadOperation(nil)
+            guard let identity = CompanyWorkspaceSession.current else { throw WorkspaceProviderAccessError.unavailable }
+            let scope = ReceiptUploadIntentJournal.scope(origin: identity.backendOrigin, email: identity.email)
+            let pending: ReceiptUploadIntentJournal.Pending
+            if recoverPending {
+                pending = try await ReceiptUploadIntentJournal.device.recover(scope: scope)
+            } else {
+                guard let receiptURL else { throw ReceiptUploadIntentJournal.Failure.absent }
+                let access = receiptURL.startAccessingSecurityScopedResource()
+                defer { if access { receiptURL.stopAccessingSecurityScopedResource() } }
+                let request = ReceiptUploadIntentJournal.Request(filename: receiptURL.lastPathComponent,
+                    contentType: UTType(filenameExtension: receiptURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream",
+                    serviceCallID: selectedServiceCallID, equipmentID: selectedServiceCall?.customerEquipmentID,
+                    equipmentName: selectedServiceCall?.equipmentSummary, customerName: selectedServiceCall?.customer?.name)
+                let payload = try ReceiptUploadIntentJournal.Payload.capture(url: receiptURL, request: request)
+                pending = try await ReceiptUploadIntentJournal.device.prepare(scope: scope, payload: payload)
             }
-
-            let data = try Data(contentsOf: receiptURL)
-            let contentType = UTType(filenameExtension: receiptURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            retainedScope = scope
+            try operation.check()
+            let request = pending.payload.request
             let response = try await GunnAireBackendService.uploadDocument(
-                data: data,
-                filename: receiptURL.lastPathComponent,
-                contentType: contentType,
-                kind: "receipt",
-                serviceCallID: selectedServiceCallID,
-                invoiceID: nil,
-                estimateID: nil,
-                customerEquipmentID: selectedServiceCall?.customerEquipmentID,
-                equipmentName: selectedServiceCall?.equipmentSummary,
-                customerName: selectedServiceCall?.customer?.name
-            )
-            backendUploadMessage = "Receipt uploaded to company storage: \(response.filename)."
+                operationID: pending.operation, data: pending.payload.data,
+                filename: request.filename, contentType: request.contentType, kind: "receipt",
+                serviceCallID: request.serviceCallID, invoiceID: nil, estimateID: nil,
+                customerEquipmentID: request.equipmentID, equipmentName: request.equipmentName,
+                customerName: request.customerName, originatingOperation: operation)
+            try operation.check()
+            let cleaned = try await ReceiptUploadIntentJournal.device.confirm(scope: scope, operation: pending.operation)
+            await ReceiptUploadIntentJournal.device.release(scope: scope)
+            retainedScope = nil
+            try operation.check()
+            backendUploadMessage = "Receipt confirmed in company storage: \(response.filename)." +
+                (cleaned ? "" : " A protected local recovery copy was retained because cleanup could not finish.")
         } catch {
-            backendUploadMessage = "Receipt upload failed: \(error.localizedDescription)"
+            if let retainedScope { await ReceiptUploadIntentJournal.device.release(scope: retainedScope) }
+            backendUploadMessage = "Receipt upload was not confirmed: \(error.localizedDescription)"
         }
     }
 
@@ -3743,30 +3767,41 @@ private extension ReceiptsAndBillsView {
             let call = selectedServiceCall
             guard selectedServiceCallID == nil || call != nil else { throw QBODocumentError.jobDestination }
             let stage = selectedJobDocumentStage == .before ? "before" : selectedJobDocumentStage == .after ? "after" : "supporting"
-            let captured = try urls.map {
-                try QBODocumentNativeWorkflow.captureManual(access: access, url: $0, call: call, stage: stage, targets: targets, context: modelContext)
-            }
-            var seen = Set<UUID>()
-            let records = captured.filter { seen.insert($0.id).inserted }
-            isSyncing = true; syncMessage = "Original files saved. Checking QuickBooks…"
+            isSyncing = true; syncMessage = "Saving original files…"
             Task { @MainActor in
                 defer { isSyncing = false }
+                // Capture reads, hashes and lists the encrypted journal off the
+                // main actor; each file is captured against a fresh listing.
+                var captured: [QBODocumentCapture] = []
+                do {
+                    for url in urls {
+                        captured.append(try await QBODocumentNativeWorkflow.captureManual(access: access, url: url,
+                            call: call, stage: stage, targets: targets, context: modelContext))
+                    }
+                } catch {
+                    syncMessage = QBODocumentNativeWorkflow.message(error)
+                    return
+                }
+                var seen = Set<UUID>()
+                let records = captured.filter { seen.insert($0.id).inserted }
+                syncMessage = "Original files saved. Checking QuickBooks…"
                 var confirmed = 0, needsReview = 0
                 for row in records {
                     do {
-                        let check = {
+                        // The business and the exact local original, re-read off
+                        // the main actor and re-checked after that suspension.
+                        let check: () async throws -> Void = {
                             try access.check()
-                            try QBODocumentNativeWorkflow.checkLocalOriginal(row, context: modelContext)
+                            try await QBODocumentNativeWorkflow.checkLocalOriginal(row, context: modelContext)
+                            try access.check()
                         }
-                        let session = try QBODocumentCaptureSession(record: row, store: .device, check: check)
-                        let client = GunnAireBackendService.documentUploadClient(check: check)
-                        if row.dispatchStarted || (row.server.map { [.sending, .uncertain, .confirmed].contains($0.state) } ?? false) {
-                            try await session.recover(client: client)
-                        } else { try await session.send(client: client) }
-                        try check()
-                        guard session.record.server?.state == .confirmed else { throw QBODocumentError.review }
-                        try QBODocumentNativeWorkflow.applyConfirmed(session.record, context: modelContext)
-                        try session.markLocalApplied()
+                        // A saved job invoice/estimate needs its original-company
+                        // proof before a new send; dispatched rows only reconcile.
+                        let live = QBODocumentNativeWorkflow.Dependencies.live
+                        let session = try await QBODocumentNativeWorkflow.deliverCaptured(row, context: modelContext,
+                            store: live.store, transport: live.transport, check: check, realmProof: live.realmProof)
+                        try await QBODocumentNativeWorkflow.applyConfirmed(session.record, context: modelContext)
+                        try await session.markLocalApplied()
                         confirmed += 1
                     } catch {
                         needsReview += 1

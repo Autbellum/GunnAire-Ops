@@ -250,7 +250,7 @@ Staff alerts are optional and account-bound. GunnAire Ops asks for Apple notific
 
 The backend queues one idempotent alert per active installation when a new field-payment collection task is assigned. Assignment creation never waits for APNs. A background worker sends through Apple's HTTP/2 provider API, retains transient failures with bounded retry, and deactivates invalid or unregistered device tokens. Logout, session expiry, and user deactivation immediately suppress pending deliveries for that registration. The visible alert is deliberately generic—**New collection task**—and its private route contains only a version, event identifier, route type, and invoice UUID. The app re-applies current business-account, role, assignment, invoice-visibility, and outstanding-balance checks after a tap.
 
-Create the APNs signing key only in the authorized Apple Developer account. Put its Team ID, Key ID, base64-encoded `.p8` contents, bundle topic, and the separate token-encryption key into the deployment secret manager. Never commit or upload the `.p8` file to this repository. The service accepts only topic `com.gunnaire.businesssuite`; Debug registrations use Apple's sandbox and Release/TestFlight registrations use production APNs. `GET /api/readiness` reports missing/invalid provider configuration, undecryptable registrations, credential rejection, stale backlog, and recent permanent failures without exposing a token or notification payload.
+Create the APNs signing key only in the authorized Apple Developer account. Put its Team ID, Key ID, base64-encoded `.p8` contents, bundle topic, and the separate token-encryption key into the deployment secret manager. Never commit or upload the `.p8` file to this repository. The backend generates APNs provider JWTs from that key, caches them for less than Apple's one-hour provider-token window, and automatically clears the cache and retries once when APNs reports a stale or invalid provider token. The service accepts only topic `com.gunnaire.businesssuite`; Debug registrations use Apple's sandbox and Release/TestFlight registrations use production APNs. `GET /api/readiness` reports missing/invalid provider configuration, undecryptable registrations, credential rejection, stale backlog, and recent permanent failures without exposing a token or notification payload.
 
 Source `2026.08.28.13` includes this path, but it is not production-active until that reviewed source is deployed, the APNs secrets are configured, the App Store privacy answers include the linked device identifier used for app functionality, and an opted-in signed physical device passes sandbox and production delivery tests.
 
@@ -275,6 +275,12 @@ An administrator can then create an expiring, revocable link from a job in GunnA
 Tokens are random, only their SHA-256 hashes are retained, capability URLs are redacted from access logs, and create/revoke actions enter the audit log. Public responses are non-cacheable and use CSP, frame, referrer, MIME, permissions, and cross-origin isolation headers. Successful opens increment non-sensitive management metadata; this is deliberately labeled **Opened**, not **Viewed** or **Read**, because email and security scanners may follow a link. A linked estimate may accept one named confirmation only; replay returns the original receipt rather than changing its identity. An administrator then imports that response into the exact CloudKit-backed estimate. The app revalidates the customer/job relationship, amount, option label, revision digest, link/response timestamps, and any existing approval evidence before applying it, and reports the server response as `applied` or `needs_attention`. An applied response cannot be downgraded. Staff must still explicitly share the link; no email is sent automatically.
 
 Before enabling it for customers, deploy reviewed backend `2026.09.06.19` or newer, host the route on the exact configured HTTPS origin, publish a customer-facing privacy notice, add edge abuse/rate controls, and verify create/open/approval/reconciliation/expiry/revocation from approved production accounts. This candidate makes applied resolutions immutable across concurrent requests, commits their audit evidence atomically, and rechecks approval-link expiry and revocation. See `PORTAL_APPROVAL_REVIEW.md` for regression evidence. Backend readiness reports the portal as needing attention while disabled, error for an unsafe origin, and ready only for a valid enabled HTTPS origin.
+
+## Customer self-service accounts
+
+The account portal is separate from the expiring link portal above and remains disabled by default. Before enabling it, configure `GUNNAIRE_CUSTOMER_ACCOUNTS_ENABLED=true`, `GUNNAIRE_CUSTOMER_ACCOUNTS_BASE_URL` to the exact public HTTPS origin that serves `/account` and `/account/verify`, `GUNNAIRE_EMAIL_PROVIDER_API_KEY` to a Postmark server token, and `GUNNAIRE_EMAIL_FROM_ADDRESS` to a verified sender. Keep the token in the host secret store; never commit it. A missing origin, token, or sender makes signup return 503 without issuing a link. Confirm the hosted route and a real sign-in email with approved test addresses before inviting customers.
+
+The backend limits magic-link attempts by its socket peer, ignoring untrusted `X-Forwarded-For`. No trusted-proxy identity mechanism is configured for this route. Behind a shared reverse proxy, the default five attempts per hour may therefore be shared by **all** customers; configure a trusted edge rate limit and abuse controls before public use. A failed or uncertain email send returns 503; the short-lived link stays usable if the provider accepted it but its response was lost. A staff administrator must link each signup to a business customer. Invoice access additionally requires that the customer's QuickBooks ID resolves in the active realm with a primary email matching the verified signup email; changing the realm or that email suspends invoice display for review. A customer with a different billing email needs the QuickBooks record corrected or an explicit reviewed account policy before invoices can appear. This source does not establish a live Postmark setup, hosted route, privacy notice, signed app build, or customer acceptance.
 
 ## Customer financing handoff
 
@@ -356,3 +362,212 @@ leftovers of an interrupted copy, backs off after repeated failures, and
 records the outcome of its last attempt in the readiness detail. A
 `backup_status.json` record proves local verification only; retain the
 artifact outside Render and its persistent disk.
+
+
+## Candidate request-memory bounds (2026-10-15)
+
+Common metadata JSON requests are limited to 1 MiB before reading. The reader
+requires ASCII decimal Content-Length, rejects duplicate lengths and unsupported
+Transfer-Encoding, and rejects truncated bodies. Existing route error contracts
+remain HTTP 400. Document uploads retain their configured decoded-file limit
+(default 12 MiB) and their separate base64 envelope limit; oversized documents
+remain HTTP 413.
+
+At most one `/api/documents` upload may decode/store/respond at once per process.
+Excess requests are rejected before reading or storing their body with HTTP 503.
+An HTTP client still sending a body can instead observe a connection closure;
+it must retain the original file and present/retry the failed upload. Native
+attachment flows retain local files and record upload failure. This is not an
+idempotency guarantee for arbitrary lost replies after a successful upload.
+Slots release after both successful and failed storage attempts.
+
+Both the root launcher and Render's canonical `cd Backend; python3 gunnaire_backend.py`
+entrypoint use the shared `BoundedBusinessServer` (64 connection handlers,
+10-second socket timeout). Excess connections close before a handler is created. The upload
+limit does not bound every replica/download/provider allocation or establish an
+RSS budget. Synthetic local macOS profiling of eight concurrent 12 MiB uploads,
+small role-filtered replica reads and a 24 MiB backup reduced observed server
+peak RSS from about 443 MiB to 180 MiB, with excess uploads rejected and then
+successfully retried sequentially. Client buffers were in a separate process.
+This does not identify the cause of the October Render restarts or prove safety
+at the server's maximum connection count / maximum replica payload.
+
+Regression coverage: `python -m unittest Backend.test_request_body_limits` uses
+isolated storage and real authenticated HTTP to verify >1 MiB and exact-limit
+upload/readback, limit+1 rejection, capacity rejection and slot cleanup.
+
+Current candidate `2026.11.02.1` admits at most one document-byte
+download per process across general document and staff workspace media routes.
+The shared slot spans verified filesystem read, post-read authority/binding checks,
+and socket write; it releases on success, rejection, timeout or disconnect. Busy
+requests return HTTP503 without reading the file. Manifests/authorization metadata
+remain available. Existing hash/size proof, no-symlink reads, attachment headers and
+post-read revocation checks remain intact. Files are still buffered (up to64MiB);
+this bounds simultaneous download allocations, not individual or global RSS.
+Direct streaming was rejected because it would send bytes before verification;
+NAS relocation alone would retain the same allocation. Clients must retain local
+state and retry failed GETs; automatic native retry is not asserted. Other replica
+and provider/PDF allocation paths remain outside this cap.
+
+Historical two-slot evidence (superseded by the current one-slot limit):
+a synthetic eight-client64MiB download probe (separate client process, paused
+responses) measured server RSS about1200MiB before and383MiB after this cap.
+Two responses were admitted; six received503 and subsequently retried with exact
+size/hash readback. RSS remained near peak afterward; allocator retention and
+other work still require host-quota/mixed-load/soak verification. This is not a
+production memory budget or evidence identifying the Render restart cause.
+
+Real TCP reset and non-reading-client timeout regressions exercise both download
+routes, then require a successful byte-identical download using the released slot.
+The timeout fixture uses the same BoundedBusinessServer mechanism with0.3seconds
+instead of production10seconds; it does not disable diagnostics or alter product
+timeouts. A mixed local process probe observed two12MiB uploads plus general/staff
+64MiB downloads during verified backup, with12 representative47,433-byte replica
+responses. Sampled peakRSS427MiB; workload2.893seconds/52.53MiB/s including a
+two-second receive pause. All uploads/readbacks/downloads/replica/backup checks
+passed. Sampling can miss short peaks; post-GCRSS stayed near427MiB. This is not
+a quota guarantee, maximum-replica stress test, long soak or incident diagnosis.
+
+### October 2026 certificate trust advisory
+
+The canonical requirements require `certifi>=2026.10.19` for the CA bundle used by Requests and HTTPX. Install from the repository-root requirements file and verify the resolved Certifi version in the actual deployment. Native Render system trust stores also require a new build; custom CA bundles and Docker images require separate verification. A healthy endpoint does not establish patched outbound TLS trust. See https://render.com/docs/advisory-emudhra. Deployment requires the normal backup, compatibility, and approval gates; no deployment is performed by changing this file.
+
+### Exact Render entrypoint quota check (2026-10-27)
+
+The direct-entrypoint regression fills all 64 connection slots, verifies refusal
+of a 65th request, then verifies socket expiry and health recovery. Default-capacity
+coverage also holds one download and verifies that the other route rejects before
+reading bytes, then succeeds after release. Both document caps are now one per
+process; file-size and integrity limits are unchanged.
+
+A mixed synthetic run using the exact Render entrypoint exceeded a conservative
+512,000,000-byte sampled RSS guard with the previous two-upload/two-download
+limits (514,359,296 bytes). The guard terminated that fixture process. Retest
+evidence for the reduced limits is recorded outside the source checkout. This
+macOS experiment cannot establish Linux cgroup/0.5 CPU or production-data headroom.
+Keep live quota, populated replica, provider/PDF, and sustained-load verification
+as release gates. Do not automatically replay uploads after uncertain transports.
+
+The corrected fifteen-wave mixed run (360 initial requests; 92.891 seconds)
+peaked at 418,611,200 bytes across 1,557 RSS samples. All 60 replica pages and
+document readbacks passed hash checks, all monitored health responses stayed
+below five seconds, and the fixture backup verified. It survived the
+512,000,000-byte guard but FAILED the retained 409,600,000-byte (20% headroom)
+target. This remains a release gate, not an accepted production memory margin.
+105 rejected downloads subsequently succeeded; 75 uncertain upload transports
+were not replayed. Admission limits sacrifice throughput during large transfers.
+
+### Verified document-buffer repair (2026-10-27)
+
+Allocation profiling of the same fifteen-wave workload identified document chunks
+and their joined copy as the largest traced buffers (about 79.7 MB each when a
+download overlapped upload verification). Between waves live traced allocations
+returned to about 42.6 MB while RSS stayed elevated. This supports temporary
+duplication plus allocator retention in the fixture; it does not exclude a
+production leak or other native allocations. Profiler overhead is excluded from
+the release workload measurement.
+
+The reader now pre-sizes BytesIO once to the validated file length rather than
+retaining a chunk list plus a joined full-size copy. An initial growing-BytesIO
+experiment worsened RSS and was rejected after the guard stopped it at
+599,769,088 bytes; its failed evidence is retained. It still returns immutable bytes only after
+size, descriptor identity/timestamps and SHA-256 verification; no unverified
+streaming was introduced. A maximum-size 64 MiB read measured peak traced
+allocation 134,346,173 bytes before and 67,243,408 bytes after on CPython 3.14.7.
+A subprocess regression enforces less than 96 MiB peak for that verified read
+and exact output length/hash. This allocation gate is distinct from the unchanged
+512,000,000-byte RSS limit and 409,600,000-byte headroom target.
+
+With pre-sizing, the unchanged fifteen-wave workload passed all original gates:
+peak RSS 246,710,272 bytes (previous chunk-list baseline 418,611,200), duration
+93.284 seconds and 1,529 samples. Health, document hashes, replica hashes and
+automatic backup verification passed. The final-wave RSS plateau was about
+245.6 MB and final idle RSS about 216.1 MB. These are local CPython/macOS results;
+Linux 512 MB / 0.5 CPU, production-populated replica and provider/PDF workloads
+remain deployment verification gates. Earlier failed runs remain evidence.
+
+The same workload extended to 45 waves also passed: 249,806,848-byte peak across
+4,547 samples / 272.609 seconds. RSS plateaued near 249 MB and ended at
+185,647,104 bytes. All 180 replica reads, 315 safe download retries, 127 upload
+readbacks and fixture backup verification passed; maximum health latency 30 ms.
+233 uncertain upload transports were not replayed. No unbounded growth was
+observed over this interval; native allocations and longer production runs remain
+outside that conclusion. This extension stresses memory, not Render's disk quota.
+
+
+### Retained document upload operations
+
+New clients retain a UUID before sending a document and first read
+`GET /api/document-uploads/{operationID}`. Only a versioned
+`document-upload-recovery-v1` response with explicit `document: null` permits
+an initial POST. A found result must match the retained local bytes and metadata.
+A missing route, failed lookup, or uncertain transport result never authorizes a
+blind write replay. Deploy the supporting backend before distributing these clients.
+
+`POST /api/documents` accepts optional `operationID` for backward compatibility.
+The same actor, operation and normalized request recover the original ID and hash;
+changed payloads or another actor receive 409. Stored operation proof is immutable.
+Recovery verifies stored bytes and current authority. Legacy unkeyed uploads remain
+supported, but legacy uncertain native attachments cannot mint recovery identities.
+Actor-bound upload identities are excluded from staff replica transfer.
+
+One upload slot still rejects overload before reading large bodies. Some clients
+observe a broken pipe instead of the early 503. Neither is upload completion;
+clients retain their original operation and reconcile through the versioned GET.
+The quota workload and 20% headroom requirement are unchanged. Linux synthetic
+success does not establish the historical production restart cause or live headroom.
+
+### Offline maintenance admission (opt-in)
+
+`GUNNAIRE_MAINTENANCE_MODE=1` (or `true`) enables maintenance on the next
+process start. Unset, `0`, or `false` retains existing behavior. Other values
+fail closed with a configuration error. There is no HTTP toggle. Enabling or
+removing this setting in production requires separate deployment/configuration
+approval; this feature does not itself change any deployed setting.
+
+Startup still performs the explicit, existing schema initialization and migration
+transaction, including required identity/schema backfills. That transaction is
+**not** a frozen-business validation phase. In maintenance it skips the ordinary
+primary-administrator upsert: an inactive or non-admin account is not reactivated
+or promoted. On an empty database no administrator is provisioned in this mode.
+After initialization, backend database scopes open the existing database with
+SQLite `mode=ro` and `query_only=ON`. Missing databases are not created by reads.
+Application logging and storage-directory setup are not business-record writes.
+
+Only exact query-free `GET /health`, `GET /api/session`, and `GET /api/readiness`
+are admitted (plus existing nonmutating CORS OPTIONS). Existing authentication
+and administrator requirements remain. A valid local application session is
+checked without updating last-used timestamps; expired/revoked/inactive sessions
+are denied without revocation/deactivation writes. Remote Google identity-token
+fallback is disabled. Existing explicitly configured development API-token mode
+retains its original semantics; maintenance never enables it. Readiness reports
+`status: maintenance`, `releaseReady: false`, and write/provider checks as
+`not_run`; it does not execute disk fsync or SQLite write probes.
+
+All other supported GET, POST and DELETE routes return HTTP 503 before auth,
+body handling, claims or callbacks. This includes provider-backed reads, portal
+open tracking, mail recovery, uploads, supplier orders, OAuth callbacks, webhook
+ingress and webhook acknowledgments. Webhook events remain pending; 503 is not
+an acknowledgment. Clients must retain pending work. Maintenance is intentionally
+not a full functioning customer/office app mode.
+
+APNs, estimate publication and scheduled-backup workers do not start. Their
+execution/claim boundaries and automatic backup sweep/prune paths are suppressed
+before work. Known QBO/Google/Drive/mail/APNs/transactional-email gateways and
+provider job mutation boundaries also reject direct calls, including token
+exchange/refresh/revoke paths. The local-AI HTTP entrypoint uses the same admission
+policy. This is application-level suppression, not an OS network sandbox for
+arbitrary code or operator scripts. Explicit standalone backup/migration tools
+remain separate operator actions and are not invoked by maintenance startup.
+
+Synthetic maintenance tests compare complete logical database snapshots around
+session reads, queued work and token operations, including 134 unacknowledged
+synthetic webhook events. Existing normal-mode suites and unchanged Linux quota
+workloads remain required. A production maintenance start still requires a fresh
+verified backup and reconciled working encryption/provider configuration; it is
+not permission to deploy or evidence of production secret continuity.
+
+The older production revision `c6d4077` does not implement this flag. A rollback
+to that revision must not be assumed to retain provider/worker suppression.
+Any release plan must separately approve its downtime, startup migrations,
+configuration continuity, fresh backup and post-deployment rollback policy.

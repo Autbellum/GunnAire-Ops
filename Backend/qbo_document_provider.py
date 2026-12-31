@@ -5,6 +5,12 @@ attachment metadata updates, deletions, or customer-send routes are accepted.
 """
 from __future__ import annotations
 
+try:
+    from Backend import maintenance
+except ModuleNotFoundError:
+    import maintenance
+
+
 import hashlib
 import re
 import urllib.error
@@ -33,6 +39,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@maintenance.operational
 def transport(request):
     try:
         parsed = urllib.parse.urlsplit(request.full_url)
@@ -68,7 +75,9 @@ def transport(request):
             if not isinstance(value, dict):
                 raise ValueError()
             return value
-    except (urllib.error.URLError, TimeoutError, ValueError, UnicodeError):
+    except (urllib.error.URLError, TimeoutError, ValueError, UnicodeError) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
         raise failure("provider_unavailable", "QuickBooks could not confirm the original file. Check its saved upload status; no automatic replacement was sent.", 502) from None
 
 
@@ -80,6 +89,7 @@ class DocumentQBOProvider:
         self.context, self.authorize, self.bearer_loader = dict(context), authorize, bearer_loader
         self.send, self.bearer = send or transport, None
 
+    @maintenance.operational
     def request(self, resource, query=None, body=None, before_send=None):
         if body is None:
             valid = (resource == "query" and set(query or {}) == {"query"}
@@ -110,7 +120,9 @@ class DocumentQBOProvider:
             self.authorize()
         try:
             result = self.send(request)
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeError):
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeError) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
             raise failure("provider_unavailable", "QuickBooks could not confirm the original file. Check its saved upload status.", 502) from None
         self.authorize()
         return result
@@ -137,6 +149,7 @@ class DocumentQBOProvider:
             raise failure("upload_unconfirmed", "QuickBooks returned an incomplete or different file lookup.")
         return values
 
+    @maintenance.operational
     def upload(self, metadata, data, request_id, before_send):
         if (not isinstance(request_id, str) or not re.fullmatch("ga-file-" + UUID, request_id)
                 or not isinstance(data, bytes) or not 1 <= len(data) <= MAX_FILE_BYTES
