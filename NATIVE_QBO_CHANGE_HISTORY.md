@@ -16,8 +16,10 @@ The UI's existing refresh, cancellation, progress and return navigation remain.
 The source still captures the original native QBO workflow at the user action,
 so the current Management sign-in gate and device connection are still required.
 Removing that device-credential dependency, moving stored payment methods and
-all other operations to shared authority, and automatic background refresh
-remain required. Fixture runs inject their own transports and never use the
+all other operations to shared authority, and a refresh while the app is closed
+remain required. While an administrator has the app open, QuickBooksAutomaticSync
+runs this same history import on any screen; see
+[QBO_SYNC_WORKFLOW_LIFECYCLE.md](QBO_SYNC_WORKFLOW_LIFECYCLE.md#automatic-sync). Fixture runs inject their own transports and never use the
 production backend.
 
 Intuit's current [CDC reference](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/changedatacapture)
@@ -63,6 +65,9 @@ The native client:
    Missing baselines, capture issues and unscoped legacy events require review.
    A latest tombstone or same-time conflicting payload stops the shared refresh,
    rather than masquerading as an empty collection or deleting local history.
+   The server projection already leaves out deleted records and superseded
+   same-time versions (see `QBO_SERVER_CHANGE_CAPTURE.md`), so this stop is a
+   guard against an older server, not the normal path.
 5. Rechecks each completed collection using an empty pinned page. Before local
    import, all thirteen collections must have succeeded and their saved server
    revisions are revalidated again. Native role, company and run checks also

@@ -373,14 +373,15 @@ class GoogleMail:
     def prepare(self, context, identifier, kind, payload):
         identifier = google.identifier(identifier)
         clear = google.canonical(payload)
-        fingerprint = hmac.new(base64.urlsafe_b64decode(self.google.encryption_key), ("mail\n" + kind + "\n" + clear).encode(), hashlib.sha256).hexdigest()
+        fingerprint_input = ("mail\n" + kind + "\n" + clear).encode()
+        fingerprint = self.google.keyring().fingerprint(fingerprint_input)
         with self.google.database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             context.check(connection)
             existing = connection.execute("SELECT * FROM google_mail_operations WHERE id=?", (identifier,)).fetchone()
             if existing is not None:
                 row = self.original(context, identifier, connection)
-                if row["kind"] != kind or not hmac.compare_digest(row["fingerprint"], fingerprint):
+                if row["kind"] != kind or not self.google.keyring().accepts_fingerprint(fingerprint_input, row["fingerprint"]):
                     raise failure("mail_changed", 409)
                 # Also verify encrypted original data before claiming idempotency.
                 if self.google.open("mail-operation", row) != payload:
@@ -466,7 +467,7 @@ class GoogleMail:
         return {**self.outcome(context, identifier), "message": detail}
 
     @maintenance.operational
-    def prepare_send(self, context, identifier, message):
+    def prepare_send(self, context, identifier, message, *, hood_review=None):
         """Explicit office composition, not a bypass for automated business sends."""
         if isinstance(message, dict) and set(message).intersection({"business", "workflow", "consent", "customerID", "invoiceID", "jobID"}):
             raise failure("mail_business_review", 403)
@@ -502,6 +503,10 @@ class GoogleMail:
                 "messageID": message_id(reply["messageID"]), "subject": payload["subject"],
                 "references": [message_id(value) for value in reply["references"]]}
         identifier = google.identifier(identifier)
+        # Only the reviewer route supplies this encrypted server binding. It is
+        # part of the immutable fingerprint and never serialized into the MIME.
+        if hood_review is not None:
+            payload["hoodReview"] = hood_review
         # Validate generated MIME size before reserving storage or dispatch.
         self.raw_message(context.owner, identifier, payload, self.google.now())
         return self.prepare(context, identifier, "send", payload)
@@ -547,13 +552,15 @@ class GoogleMail:
             raise failure("mail_changed", 409)
 
     @maintenance.operational
-    def send(self, context, identifier):
+    def send(self, context, identifier, *, hood_review=None):
         row = self.original(context, identifier)
         if row["kind"] != "send":
             raise failure()
         if row["state"] != "prepared":
             return self.outcome(context, identifier)  # Never claim another dispatch.
         payload = self.google.open("mail-operation", row)
+        if payload.get("hoodReview") != hood_review:
+            raise failure("mail_business_review", 403)
         self.verify_reply(context, payload)
         raw = self.raw_message(context.owner, row["id"], payload, google.timestamp(row["created_at"]))
         if self.claim(context, identifier) is None:

@@ -822,6 +822,29 @@ enum GunnAireBackendService {
         } catch { throw customerPublicationError(error) }
     }
 
+    static func updateCustomer(_ request: QuickBooksCustomerUpdateRequest) async throws -> QuickBooksCustomerUpdateResponse {
+        let data: Data
+        do {
+            data = try await send(path: "/api/customer-publications/update", method: "POST", body: JSONEncoder().encode(request))
+        } catch let error as CancellationError {
+            throw error
+        } catch GunnAireBackendError.server(let status, _) {
+            switch status {
+            case 409: throw QuickBooksCustomerUpdateError.changed
+            // An earlier server answers this route with 400 or 404.
+            case 400, 404: throw QuickBooksCustomerUpdateError.rejected
+            case 401, 403: throw QuickBooksCustomerUpdateError.accessRequired
+            default: throw QuickBooksCustomerUpdateError.unavailable
+            }
+        } catch {
+            throw QuickBooksCustomerUpdateError.unavailable
+        }
+        guard let response = try? JSONDecoder().decode(QuickBooksCustomerUpdateResponse.self, from: data) else {
+            throw QuickBooksCustomerUpdateError.unconfirmed
+        }
+        return response
+    }
+
     static func customerPublications(companyID: UUID, customerID: UUID) async throws -> [CustomerPublicationRecord] {
         do {
             let path = "/api/customer-publications?companyID=\(companyID.uuidString.lowercased())&localCustomerID=\(customerID.uuidString.lowercased())"

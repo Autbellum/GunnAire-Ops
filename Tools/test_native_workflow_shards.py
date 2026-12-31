@@ -47,6 +47,21 @@ class NativeWorkflowShardTests(unittest.TestCase):
             "testScheduledJobOpensHVACSafetyCheckAndReturnsToTheJob",
             "testJobDocumentationOpensHVACSafetyCheckAndReturnsToTheJob",
             "testExpenseJobPickerKeepsPendingCustomerVisibleAndBlocksSubmission",
+            "testEditedCustomerAddressAsksAboutTheServiceLocationAndIsSaved",
+            "testAdministratorCreatesCustomerOfflineAndHandsItToCustomerSync",
+            "testCustomerRecordUsesFocusedOperationalWorkspaces",
+            "testStandardCustomerRecordIsReadOnlyAndKeepsReviewNavigation",
+            "testFieldFormDraftSurvivesTerminationAndCompletesOnlyOnce",
+            "testFieldFormLostCompletionAcknowledgementRecoversWithoutAnotherCopy",
+            "testRetiredFieldFormDraftKeepsOriginalAnswersUntilExplicitDiscard",
+            "testSavedFieldFormHistoryRetainsOriginalRevisionAndExplainsUnreadableRecords",
+            "testAdministratorCanCreateARequiredFieldFormTemplate",
+            "testJobWorkStageSurfacesRequiredFieldFormsWithoutOverloadingTheWorkspace",
+            "testEquipmentEditorUsesProgressiveDisclosureInTheCustomerRecord",
+            "testPendingEstimateRequiresTraceableCustomerApprovalEvidence",
+            # Swipe Retire, then confirm: the path that quit the app before
+            # the swipe button stopped claiming a destructive role.
+            "testAdministratorCreatesAndRetiresCompactRecurringTechnicianHours",
         ):
             self.assertIn(name, declared)
         self.assertEqual(len(declared), len(set(declared)))

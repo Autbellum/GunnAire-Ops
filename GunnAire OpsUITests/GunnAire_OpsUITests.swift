@@ -4082,15 +4082,22 @@ final class GunnAire_OpsUITests: XCTestCase {
             serviceDiagnostic.exists,
             "The second required form was not present in the current iPad accessibility viewport."
         )
-        let otherForms = app.staticTexts["Other and completed forms"]
-        for _ in 0..<3 where !otherForms.exists {
-            app.swipeUp()
-        }
-        XCTAssertTrue(otherForms.exists)
+        // Both starter forms for a service job are required and listed above, so
+        // no empty group is offered, and no other job type's form appears.
+        let unexpected = app.staticTexts.matching(NSPredicate(
+            format: "label == %@ OR label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS %@",
+            "Other and completed forms", "Repair Completion", "Replacement Commissioning", "Install Start-Up"
+        ))
         let workEvidence = XCTAttachment(screenshot: app.screenshot())
         workEvidence.name = "Required service forms in the job work stage"
         workEvidence.lifetime = .keepAlways
         add(workEvidence)
+        // Rows load as they scroll into view, so look at each position.
+        for _ in 0..<3 {
+            XCTAssertEqual(unexpected.count, 0)
+            app.swipeUp()
+        }
+        XCTAssertEqual(unexpected.count, 0)
     }
 
     @MainActor
@@ -4204,21 +4211,26 @@ final class GunnAire_OpsUITests: XCTestCase {
         app.typeKey(.escape, modifierFlags: [])
         let confirmation = app.switches["Customer reviewed the scope, total price, and terms"]
         confirmation.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        let initialConfirmationSelected = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value == '1'"),
-            object: confirmation
-        )
-        if XCTWaiter.wait(for: [initialConfirmationSelected], timeout: 2) != .completed {
-            // Simulator text-entry focus can occasionally consume the first
-            // synthesized switch event even after Escape. Retry semantically
-            // only while the switch is still off.
+        // Simulator text-entry focus can occasionally consume the first
+        // synthesized switch event even after Escape. On a slow hosted runner
+        // a tap that did land can also take seconds to show, and a blind
+        // second tap then turns the switch back off. So wait long enough to
+        // see a late first tap, and tap again only while it still reads off.
+        var confirmationAttempts = 1
+        while confirmation.value as? String != "1" && confirmationAttempts < 3 {
+            let selected = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "value == '1'"),
+                object: confirmation
+            )
+            if XCTWaiter.wait(for: [selected], timeout: 5) == .completed { break }
             confirmation.tap()
+            confirmationAttempts += 1
         }
         let confirmationSelected = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value == '1'"),
             object: confirmation
         )
-        XCTAssertEqual(XCTWaiter.wait(for: [confirmationSelected], timeout: 3), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [confirmationSelected], timeout: 5), .completed)
         let approveButton = app.buttons["Approve"]
         let enabled = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "enabled == true"),
@@ -7437,6 +7449,52 @@ final class GunnAire_OpsUITests: XCTestCase {
     }
 
     @MainActor
+    func testEditedCustomerAddressAsksAboutTheServiceLocationAndIsSaved() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-enableSplashVideo", "NO",
+            "-disableCloudKitForTesting",
+            "-uiTestAuthenticatedAdmin",
+            "-uiTestSeedCollectibleJob"
+        ]
+        app.launch()
+
+        revealSidebarDestination("Customers", in: app).tap()
+        XCTAssertTrue(app.navigationBars["Customers"].waitForExistence(timeout: 10))
+        let record = app.buttons["OpenCustomerRecord-A1000000-0000-4000-8000-000000000001"]
+        for _ in 0..<5 where !record.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(record))
+        record.tap()
+
+        let editor = app.navigationBars["Edit Customer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        let phone = app.textFields["CustomerRecordPhone"]
+        for _ in 0..<4 where !phone.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(phone))
+        replaceText(in: phone, with: "555-0177")
+        let address = app.descendants(matching: .any)["CustomerRecordAddress"].firstMatch
+        XCTAssertTrue(waitForHittable(address))
+        replaceText(in: address, with: "40 Oak Ave, Durham, NC 27701")
+        editor.buttons["Save"].tap()
+
+        let question = app.alerts["Update the service location too?"]
+        XCTAssertTrue(question.waitForExistence(timeout: 5))
+        question.buttons["Update Both"].tap()
+        XCTAssertTrue(app.navigationBars["Customers"].waitForExistence(timeout: 10))
+
+        for _ in 0..<5 where !record.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(record))
+        record.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        for _ in 0..<4 where !phone.isHittable { app.swipeUp() }
+        XCTAssertEqual(phone.value as? String, "555-0177")
+        XCTAssertEqual(address.value as? String, "40 Oak Ave, Durham, NC 27701")
+        app.segmentedControls["CustomerProfileWorkspacePicker"].buttons["Systems"].tap()
+        XCTAssertTrue(app.staticTexts["40 Oak Ave, Durham, NC 27701"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testCustomerRecordUsesFocusedOperationalWorkspaces() throws {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
@@ -9085,8 +9143,17 @@ final class GunnAire_OpsUITests: XCTestCase {
         // entry so the exact-value assertions still detect selection failures.
         app.typeKey(XCUIKeyboardKey.shift.rawValue, modifierFlags: [])
         savedQuantity.tap()
+        // Changing from the software keyboard to hardware input can move the
+        // sheet. Confirm focus and an unobstructed action before Command-A.
+        let hardwareReady = waitForHittable(done)
+        if !hardwareReady { retainNavigationFailure(app, name: "Inventory keyboard transition did not settle") }
+        XCTAssertTrue(hardwareReady, "The inventory editor must be active before hardware selection.")
+        let hardwareEntryStart = Date()
         savedQuantity.typeKey("a", modifierFlags: .command)
         for key in "6.5" { savedQuantity.typeKey(String(key), modifierFlags: []) }
+        if Date().timeIntervalSince(hardwareEntryStart) > 30 {
+            retainNavigationFailure(app, name: "Hardware inventory selection or entry did not settle")
+        }
         if savedQuantity.value as? String != "6.5" {
             retainNavigationFailure(app, name: "Hardware quantity draft did not retain the full decimal")
         }
@@ -9218,7 +9285,13 @@ final class GunnAire_OpsUITests: XCTestCase {
         requireContextualControl("Inventory action after returning to portrait")
         done.tap(); requireEditingEnded()
         XCTAssertEqual(quantity.value as? String, "6.5")
-        XCTAssertTrue(waitForHittable(app.buttons["Cancel"])); app.buttons["Cancel"].tap()
+        // On the hosted iPad the first post-rotation hit test took
+        // more than ten seconds while checking the keyboard and Cancel.
+        let cancelCatalog = app.buttons["Cancel"]
+        let cancelReady = waitForHittable(cancelCatalog, timeout: 20)
+        if !cancelReady { retainNavigationFailure(app, name: "Catalog Cancel unavailable after keyboard dismissal") }
+        XCTAssertTrue(cancelReady, "Cancel must remain tappable after returning to portrait.")
+        cancelCatalog.tap()
         XCTAssertTrue(app.navigationBars["QuickBooks Management"].waitForExistence(timeout: 10))
         XCTAssertTrue(waitForHittable(addItem)); addItem.tap()
         XCTAssertTrue(navigation.waitForExistence(timeout: 3))

@@ -13,6 +13,12 @@ import os
 from pathlib import Path
 import re
 import stat
+try:
+    from Backend.document_allocation import AllocationLane
+except ModuleNotFoundError:
+    from document_allocation import AllocationLane
+
+_READ_ALLOCATOR = AllocationLane("document-read")
 
 MAX_BYTES = 64 * 1024 * 1024
 _MIME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+/[A-Za-z0-9!#$%&'*+.^_`|~-]+", re.ASCII)
@@ -63,27 +69,42 @@ def write_document_bytes(destination: Path, data: bytes):
         os.fsync(output.fileno())
 
 
-def release_verified_file_cache(fd):
-    # Linux charges page cache to this service's memory cgroup. After full
-    # verification the response owns its immutable bytes; retaining another
-    # copy in cache grows with stored uploads. This advisory affects only this
-    # open file, never deletes data, and is optional on other platforms.
+def release_read_file_cache(fd, offset=0, length=0):
+    # Advisory eviction of clean pages from this pinned regular file only.
+    # This is neither an integrity verdict nor deletion. Copied bytes remain
+    # private until the complete digest, inode and mutation checks succeed.
     advise = getattr(os, "posix_fadvise", None)
     option = getattr(os, "POSIX_FADV_DONTNEED", None)
     if advise is not None and option is not None:
         try:
-            advise(fd, 0, 0, option)
+            advise(fd, offset, length, option)
         except OSError:
             pass  # Cache advice is not a storage-integrity requirement.
 
 
-def read_document(storage_root: Path, stored_path, *, expected_bytes=None, expected_sha256=None, maximum=MAX_BYTES):
+def release_verified_file_cache(fd):
+    release_read_file_cache(fd)
+
+
+def read_document(storage_root: Path, stored_path, *, expected_bytes=None, expected_sha256=None, maximum=MAX_BYTES, retain_bytes=True):
+    if retain_bytes is True:
+        return _READ_ALLOCATOR.run(_read_document, storage_root, stored_path,
+            expected_bytes=expected_bytes, expected_sha256=expected_sha256,
+            maximum=maximum, retain_bytes=retain_bytes)
+    return _read_document(storage_root, stored_path, expected_bytes=expected_bytes,
+        expected_sha256=expected_sha256, maximum=maximum, retain_bytes=retain_bytes)
+
+
+def _read_document(storage_root: Path, stored_path, *, expected_bytes, expected_sha256, maximum, retain_bytes):
     if (type(maximum) is not int or not 1 <= maximum <= MAX_BYTES
             or expected_bytes is not None and (type(expected_bytes) is not int or not 1 <= expected_bytes <= maximum)):
         raise DocumentReadError(409, "Document size is outside the supported limit.")
     if expected_sha256 is not None and (type(expected_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None):
         raise DocumentReadError(503, "Original document proof is invalid.")
+    if type(retain_bytes) is not bool:
+        raise DocumentReadError(503, "Invalid document verification mode.")
     descriptors = []
+    buffer = None
     try:
         # Resolve only the configured root; resolving the file before opening
         # would follow symlinks and leave a check/open race. Walk each component
@@ -113,8 +134,10 @@ def read_document(storage_root: Path, stored_path, *, expected_bytes=None, expec
         # retain old large allocations in the host allocator. getvalue() returns
         # immutable bytes without a second full-size chunk-list copy.
         # Never send bytes before complete file and digest verification.
-        buffer, total = io.BytesIO(), 0
-        if before.st_size:
+        buffer, total = (io.BytesIO() if retain_bytes else None), 0
+        digest = hashlib.sha256()
+        advised_through = 0
+        if retain_bytes and before.st_size:
             buffer.seek(before.st_size - 1)
             buffer.write(b"\0")
             buffer.seek(0)
@@ -127,14 +150,20 @@ def read_document(storage_root: Path, stored_path, *, expected_bytes=None, expec
             total += len(block)
             if total > before.st_size:
                 raise DocumentReadError(409, "Document changed during the download. Refresh and retry.")
-            buffer.write(block)
+            digest.update(block)
+            if buffer is not None:
+                buffer.write(block)
+            # Bound duplicate page-cache residency during a large read, not
+            # merely after it. No bytes are sent and no proof is trusted here.
+            if total - advised_through >= 1024 * 1024:
+                release_read_file_cache(fd, advised_through, total - advised_through)
+                advised_through = total
         after = os.fstat(fd)
         fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         if total != before.st_size or any(getattr(before, name) != getattr(after, name) for name in fields):
             raise DocumentReadError(409, "Document changed during the download. Refresh and retry.")
-        data = buffer.getvalue()
-        buffer.close()
-        if expected_sha256 is not None and not hmac.compare_digest(hashlib.sha256(data).hexdigest(), expected_sha256):
+        data = buffer.getvalue() if buffer is not None else None
+        if expected_sha256 is not None and not hmac.compare_digest(digest.hexdigest(), expected_sha256):
             raise DocumentReadError(409, "Document bytes do not match the original upload. Keep the original for review.")
         release_verified_file_cache(fd)
         return data
@@ -146,5 +175,13 @@ def read_document(storage_root: Path, stored_path, *, expected_bytes=None, expec
         status = 403 if error.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM) else 404
         raise DocumentReadError(status, "Document file is unavailable.") from None
     finally:
+        if buffer is not None:
+            buffer.close()
         for fd in reversed(descriptors):
             os.close(fd)
+
+
+def verify_document(storage_root: Path, stored_path, *, expected_bytes, expected_sha256):
+    """Prove bytes with the identical descriptor/race checks, retaining no file body."""
+    return read_document(storage_root, stored_path, expected_bytes=expected_bytes,
+                         expected_sha256=expected_sha256, retain_bytes=False)

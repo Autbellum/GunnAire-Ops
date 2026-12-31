@@ -28,6 +28,15 @@ provider change between reads, nor does an arrival sequence establish provider
 version order. Consumers must reconcile timestamps, identity and financial
 semantics before applying any record.
 
+The read projection sends only what QuickBooks holds now. QuickBooks never
+restores a deleted record, so a record with any stored deletion is left out of
+every page, count and pinned maximum, and an older version that shares its
+QuickBooks timestamp with a later capture of the same record is superseded by
+it. Both stay stored. This keeps the native client's refresh, which stops on a
+latest tombstone or a same-time conflict, from stopping on ordinary QuickBooks
+deletions. Local records linked to a deleted QuickBooks record are not removed
+or flagged by this projection.
+
 ## Verified provider contract
 
 The current primary pages were read in Safari on September 7, 2026:

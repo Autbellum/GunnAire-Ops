@@ -203,6 +203,8 @@ final class StaffPushNotificationManager: NSObject, ObservableObject {
     }
 
     func activateForCurrentSessionIfNeeded() async {
+        DailyReminderController.shared.resumePendingTap()
+        Task { await DailyReminderController.shared.refresh() }
         await restoreStoredPreference()
         guard !applyUITestStateIfRequested() else { return }
         await refreshAndRegisterIfNeeded()
@@ -489,7 +491,9 @@ extension StaffPushNotificationManager: UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         let userInfo = notification.request.content.userInfo
-        if StaffPushNotificationRouteParser.paymentCollectionInvoiceID(from: userInfo) != nil
+        if (DailyScheduleReminder(request: notification.request) != nil &&
+                UserDefaults.standard.bool(forKey: "hasAuthenticatedUser"))
+            || StaffPushNotificationRouteParser.paymentCollectionInvoiceID(from: userInfo) != nil
             || StaffPushNotificationRouteParser.serviceRequestID(from: userInfo) != nil {
             completionHandler([.banner, .list, .sound])
         } else {
@@ -502,7 +506,10 @@ extension StaffPushNotificationManager: UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        if let invoiceID = StaffPushNotificationRouteParser.paymentCollectionInvoiceID(
+        if let reminder = DailyScheduleReminder(request: response.notification.request),
+           response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            Task { @MainActor in DailyReminderController.shared.openToday(for: reminder) }
+        } else if let invoiceID = StaffPushNotificationRouteParser.paymentCollectionInvoiceID(
             from: response.notification.request.content.userInfo
         ) {
             GunnAireAppIntentRouter.storeFieldPaymentCollectionRoute(invoiceID)

@@ -486,7 +486,19 @@ final class ServiceDocumentAttachment {
         sharedCompanySyncDetail = "Shared company storage upload failed: \(errorDescription)"
     }
 
+    /// A shared file restored on another device can have a new local UUID.
+    /// Reserve the generated report name independently of that local ID.
+    var isUnsignedHoodReport: Bool {
+        guard kind == .customerDocument else { return false }
+        if caption == "Hood Performance Test • Unsigned field report" { return true }
+        let name = displayName.lowercased()
+        let prefix = "hood-test-"
+        guard name.hasPrefix(prefix), name.hasSuffix(".pdf") else { return false }
+        return UUID(uuidString: String(name.dropFirst(prefix.count).dropLast(4))) != nil
+    }
+
     var canLinkToQuickBooksInvoiceAttachment: Bool {
+        guard !isUnsignedHoodReport else { return false }
         switch kind {
         case .serviceReport, .beforePhoto, .afterPhoto, .diagnosticPhoto, .equipmentDataPlatePhoto, .warrantyEvidence, .customerDocument, .invoiceSupport, .estimateSupport, .other:
             return true
@@ -496,6 +508,7 @@ final class ServiceDocumentAttachment {
     }
 
     var canLinkToQuickBooksInvoiceDocument: Bool {
+        guard !isUnsignedHoodReport else { return false }
         switch kind {
         case .serviceReport, .beforePhoto, .afterPhoto, .diagnosticPhoto, .equipmentDataPlatePhoto, .warrantyEvidence, .customerDocument, .invoiceSupport, .other:
             return true
@@ -505,6 +518,7 @@ final class ServiceDocumentAttachment {
     }
 
     var canLinkToQuickBooksEstimateDocument: Bool {
+        guard !isUnsignedHoodReport else { return false }
         switch kind {
         case .serviceReport, .beforePhoto, .afterPhoto, .diagnosticPhoto, .equipmentDataPlatePhoto, .warrantyEvidence, .customerDocument, .estimateSupport, .other:
             return true

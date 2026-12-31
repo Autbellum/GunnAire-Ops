@@ -6,7 +6,7 @@ import XCTest
 /// Pins the schema seeder against what the app actually writes to CloudKit.
 ///
 /// The seeder exists because the Development schema is missing both the six
-/// record types a staff invitation writes and eleven SwiftData stored properties
+/// record types a staff invitation writes and twelve SwiftData stored properties
 /// added between 2026-09-07 and 2026-10-01. An earlier version seeded only the
 /// staff root and the share, which would have left an invitation failing on the
 /// very next write. These tests fail if the seeded set drifts from the writers
@@ -88,13 +88,14 @@ final class CloudKitSchemaSeedTests: XCTestCase {
             "CD_quickBooksCatalogDetailsJSON",
         ],
         "CD_TimeEntry": ["CD_deviceClockDriftSeconds", "CD_clockDriftFlaggedForReview"],
+        "CD_ServiceDocumentAttachment": ["CD_sharedCompanyUploadOperationID"],
     ]
 
     func testSeedsExactlyTheMissingModelFields() {
         let actual = CloudKitSchemaSeed.missingModelFields.mapValues { Set($0.keys) }
         XCTAssertEqual(actual, expectedMissing)
         let total = CloudKitSchemaSeed.missingModelFields.values.reduce(0) { $0 + $1.count }
-        XCTAssertEqual(total, 11, "Eleven stored properties require schema registration.")
+        XCTAssertEqual(total, 12, "Twelve stored properties require schema registration.")
     }
 
     func testEveryMirroredNameCarriesCoreDataPrefix() {
@@ -135,6 +136,14 @@ final class CloudKitSchemaSeedTests: XCTestCase {
         // collectionAttemptID is UUID?, stored as STRING exactly like the
         // already-registered refundedPaymentID: UUID? column.
         XCTAssertEqual(CloudKitSchemaSeed.missingModelFields["CD_Payment"]?["CD_collectionAttemptID"], .string)
+    }
+
+    func testSharedUploadOperationIdentifierUsesString() {
+        // sharedCompanyUploadOperationID is UUID?, which mirrors as STRING.
+        XCTAssertEqual(
+            CloudKitSchemaSeed.missingModelFields["CD_ServiceDocumentAttachment"]?["CD_sharedCompanyUploadOperationID"],
+            .string
+        )
     }
 
     func testCalendarPublicationDatesUseDateTimeFields() {
