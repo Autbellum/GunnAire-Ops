@@ -2711,11 +2711,22 @@ final class GunnAire_OpsUITests: XCTestCase {
 
         let settingsForm = app.collectionViews["SettingsForm"]
         let manageForms = app.buttons["ManageFieldFormTemplates"]
-        for _ in 0..<8 where !manageForms.exists || !manageForms.isHittable {
-            settingsForm.swipeUp()
+        // A swipe can leave the row's center at the edge of the title bar's
+        // scroll fade. The row is on screen there, but XCTest can fail to find
+        // a tap point and end the test. Move it into the middle of the form.
+        for _ in 0..<8 {
+            guard manageForms.exists else {
+                settingsForm.swipeUp()
+                continue
+            }
+            let form = settingsForm.frame
+            let offset = form.midY - manageForms.frame.midY
+            guard abs(offset) > form.height / 4 else { break }
+            let start = settingsForm.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let distance = min(max(offset, -form.height / 3), form.height / 3)
+            start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: distance)))
         }
-        XCTAssertTrue(manageForms.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(manageForms.isHittable, app.debugDescription)
+        XCTAssertTrue(waitForHittable(manageForms), app.debugDescription)
         manageForms.tap()
 
         let createForm = app.buttons["CreateFieldFormTemplate"]
