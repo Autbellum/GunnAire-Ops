@@ -4211,21 +4211,26 @@ final class GunnAire_OpsUITests: XCTestCase {
         app.typeKey(.escape, modifierFlags: [])
         let confirmation = app.switches["Customer reviewed the scope, total price, and terms"]
         confirmation.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        let initialConfirmationSelected = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value == '1'"),
-            object: confirmation
-        )
-        if XCTWaiter.wait(for: [initialConfirmationSelected], timeout: 2) != .completed {
-            // Simulator text-entry focus can occasionally consume the first
-            // synthesized switch event even after Escape. Retry semantically
-            // only while the switch is still off.
+        // Simulator text-entry focus can occasionally consume the first
+        // synthesized switch event even after Escape. On a slow hosted runner
+        // a tap that did land can also take seconds to show, and a blind
+        // second tap then turns the switch back off. So wait long enough to
+        // see a late first tap, and tap again only while it still reads off.
+        var confirmationAttempts = 1
+        while confirmation.value as? String != "1" && confirmationAttempts < 3 {
+            let selected = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "value == '1'"),
+                object: confirmation
+            )
+            if XCTWaiter.wait(for: [selected], timeout: 5) == .completed { break }
             confirmation.tap()
+            confirmationAttempts += 1
         }
         let confirmationSelected = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value == '1'"),
             object: confirmation
         )
-        XCTAssertEqual(XCTWaiter.wait(for: [confirmationSelected], timeout: 3), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [confirmationSelected], timeout: 5), .completed)
         let approveButton = app.buttons["Approve"]
         let enabled = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "enabled == true"),
