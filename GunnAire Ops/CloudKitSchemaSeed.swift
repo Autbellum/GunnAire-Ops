@@ -15,8 +15,8 @@ import Foundation
 ///    types a staff invitation writes exist in either schema and every
 ///    invitation fails with "Cannot create new type … in production schema".
 ///
-/// 2. **SwiftData model fields.** Eleven stored properties added between
-///    2026-09-07 and 2026-10-01 require Development schema registration, because
+/// 2. **SwiftData model fields.** Twelve stored properties added between
+///    2026-09-07 and 2026-12-16 require Development schema registration, because
 ///    no development-environment sync has happened since. Seven of them are
 ///    QuickBooks sync-state fields.
 ///
@@ -90,6 +90,9 @@ enum CloudKitSchemaSeed {
         "CD_TimeEntry": [
             "CD_deviceClockDriftSeconds": .double,
             "CD_clockDriftFlaggedForReview": .int64,
+        ],
+        "CD_ServiceDocumentAttachment": [
+            "CD_sharedCompanyUploadOperationID": .string,
         ],
     ]
 
@@ -226,7 +229,7 @@ enum CloudKitSchemaSeed {
         var lines = log
         lines.append("")
         if cleanedUp {
-            lines.append("Next: confirm the six GAStaff*/cloudkit.share types and the eleven model fields appear in CloudKit Console → Development, then deploy Development to Production.")
+            lines.append("Next: confirm the six GAStaff*/cloudkit.share types and the twelve model fields appear in CloudKit Console → Development, then deploy Development to Production.")
         } else {
             lines.append("Zone \(zone.zoneID.zoneName) was left in place for inspection. Delete it once you have read the failure above.")
         }
