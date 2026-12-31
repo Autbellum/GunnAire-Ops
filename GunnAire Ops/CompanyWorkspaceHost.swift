@@ -688,7 +688,7 @@ struct CompanyWorkspaceHost: View {
     var body: some View {
         Group {
             if let container = access.authorizedContainer {
-                ContentView().modifier(JobBillingRecoveryModifier()).modifier(StaffReplicaSourceRecoveryModifier()).modelContainer(container)
+                ContentView().modifier(JobBillingRecoveryModifier()).modifier(StaffReplicaSourceRecoveryModifier()).modifier(QuickBooksAutomaticSyncModifier()).modelContainer(container)
                     .id(access.generation)
             } else if let presentation = receive.authorizedPresentation {
                 // One verified session, never independently published host/identity

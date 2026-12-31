@@ -2992,6 +2992,10 @@ struct QuickBooksAddress: Codable {
     var CountrySubDivisionCode: String? = nil
     var PostalCode: String? = nil
     var Country: String? = nil
+    var Line2: String? = nil
+    var Line3: String? = nil
+    var Line4: String? = nil
+    var Line5: String? = nil
 }
 
 nonisolated struct QuickBooksLineItem: Codable, Sendable {
@@ -3226,9 +3230,19 @@ struct QuickBooksCustomer: Codable, Identifiable {
     let PrimaryEmailAddr: QuickBooksEmailAddress?
     let BillAddr: QuickBooksAddress?
     var Active: Bool? = nil
+    var MetaData: QuickBooksRecordTimes? = nil
 
     var id: String { Id }
     var reference: QuickBooksReference { QuickBooksReference(value: Id, name: DisplayName) }
+}
+
+struct QuickBooksRecordTimes: Codable {
+    let LastUpdatedTime: String?
+
+    var lastUpdated: Date? {
+        guard let LastUpdatedTime, let time = try? QuickBooksHistoryTimestamp(LastUpdatedTime) else { return nil }
+        return Date(timeIntervalSince1970: Double(time.seconds) + Double(time.microseconds) / 1_000_000)
+    }
 }
 
 struct QuickBooksCustomerCreate: Codable {
@@ -3334,7 +3348,8 @@ enum QuickBooksCustomerCreateOperation {
     ) -> Bool {
         conflicts(normalizedEmail(draft.email), normalizedEmail(remote.PrimaryEmailAddr?.Address)) ||
         conflicts(normalizedPhone(draft.phone), normalizedPhone(remote.PrimaryPhone?.FreeFormNumber)) ||
-        conflicts(normalizedText(draft.billingAddress), normalizedText(remote.BillAddr?.Line1))
+        (!normalizedText(draft.billingAddress).isEmpty && !normalizedText(remote.BillAddr?.singleLine).isEmpty &&
+            remote.BillAddr?.agrees(with: draft.billingAddress) != true)
     }
 
     private static func hasMatchingContactEvidence(
@@ -3343,7 +3358,7 @@ enum QuickBooksCustomerCreateOperation {
     ) -> Bool {
         matches(normalizedEmail(draft.email), normalizedEmail(remote.PrimaryEmailAddr?.Address)) ||
         matches(normalizedPhone(draft.phone), normalizedPhone(remote.PrimaryPhone?.FreeFormNumber)) ||
-        matches(normalizedText(draft.billingAddress), normalizedText(remote.BillAddr?.Line1))
+        remote.BillAddr?.agrees(with: draft.billingAddress) == true
     }
 
     private static func conflicts(_ local: String, _ remote: String) -> Bool {

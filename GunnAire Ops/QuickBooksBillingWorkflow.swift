@@ -1324,10 +1324,13 @@ final class QuickBooksBillingWorkflow {
                 guard let token = current.SyncToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
                     throw QuickBooksDataAPI.QBError.missingSyncToken(entity: "invoice")
                 }
+                // An unchanged address keeps QuickBooks' own city, state and ZIP.
+                let shipAddress = taxAddresses == nil && current.ShipAddr?.agrees(with: invoice.siteAddress) == true
+                    ? current.ShipAddr : payload.ShipAddr
                 attemptedWrite = true
                 remote = try await run.receive { api.updateInvoice(.init(Id: identifier, SyncToken: token,
                     CustomerRef: payload.CustomerRef, Line: payload.Line, PrivateNote: payload.PrivateNote,
-                    BillEmail: payload.BillEmail, ShipAddr: payload.ShipAddr, ShipFromAddr: payload.ShipFromAddr, DueDate: payload.DueDate,
+                    BillEmail: payload.BillEmail, ShipAddr: shipAddress, ShipFromAddr: payload.ShipFromAddr, DueDate: payload.DueDate,
                     GlobalTaxCalculation: payload.GlobalTaxCalculation, ApplyTaxAfterDiscount: payload.ApplyTaxAfterDiscount), completion: $0) }
             } else {
                 let remotes = try await run.receive(api.fetchInvoices)

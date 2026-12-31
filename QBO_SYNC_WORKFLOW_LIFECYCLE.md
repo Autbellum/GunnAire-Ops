@@ -150,6 +150,48 @@ and [backend run](https://github.com/Autbellum/GunnAire-Ops/actions/runs/3409122
 Those results establish the earlier balance/QR checkpoint, not this subsequent
 workflow lifecycle change.
 
+## Automatic sync
+
+QuickBooksAutomaticSync refreshes QuickBooks data without anyone opening
+QuickBooks Management or pressing Sync All. It is app code only.
+
+- It runs while a verified administrator has the app open, on any screen. The
+  first check is 45 seconds after opening. A refresh is due 15 to 20 minutes
+  after the last completed one. Failures retry after 2 minutes, doubling to at
+  most about an hour.
+- It reads all thirteen shared-history collections. Nothing is imported unless
+  every one is complete and revalidated. There is no direct-provider fallback.
+- When every collection's connection, last sequence and version count match the
+  last import in this app launch, nothing is downloaded or imported. A complete
+  read happens at least once a day and after every launch.
+- Apart from the customer edits described below, it only reads from QuickBooks.
+  Pending attachment uploads, stored cards,
+  accounting defaults and change-alert handling stay with the existing paths.
+- It waits up to about ten minutes for unsaved edits and publications to finish,
+  then rechecks the history before saving.
+- Sync All, catalog actions, publishing and emailing on the QuickBooks screen,
+  and the invoice picker's catalog refresh, stop it and go first.
+- Customer name, phone, email and address follow the side that changed, for
+  automatic sync, Sync All and the invoice screen's refresh alike:
+  - changed only in QuickBooks: imported;
+  - changed only in the app: sent to QuickBooks through the company server;
+  - changed on both, or no record that they ever agreed: neither is replaced.
+    **Sync Health → Review Customer Differences** shows both versions, when each
+    changed if known, and waits for a person to choose.
+  A phone, email or address removed in the app is also left for review, because
+  the server never removes a detail in QuickBooks.
+- Digests of the last agreed values are stored in UserDefaults on each device for
+  each company connection; no contact details are. A new device therefore reviews
+  existing differences instead of guessing. App edit times are also per device
+  and are only shown, never used to decide.
+- Sync Health shows its status and a switch for the current device.
+
+Limits: nothing refreshes while the app is closed. Two devices on one Apple
+account have no shared lock, so both can create the same new QuickBooks record if
+they import it before CloudKit delivers the other's copy. The opening pause and
+random stagger make that less likely but do not prevent it; leaving automatic
+sync on for one device does.
+
 ## Remaining full-goal requirements
 
 Follow-up: Management catalog approval/retry, comparison and both reviewed

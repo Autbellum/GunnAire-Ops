@@ -1408,7 +1408,7 @@ def encrypt_catalog_payload(raw):
 
 @maintenance.operational
 def qbo_customer_transport(request):
-    """Customer-only fixed-origin transport. No send-email, update or delete route."""
+    """Customer-only fixed-origin transport. No send-email or delete route."""
     try:
         parsed = urllib.parse.urlsplit(request.full_url)
         if (parsed.scheme != "https" or parsed.hostname not in
@@ -1505,6 +1505,17 @@ class CustomerQBOProvider:
         validated = customer_publications.validate_customer({key: value for key, value in customer.items() if key != "Notes"})
         return self.request("customer", {"requestid": request_id},
                             {**validated, "Notes": customer["Notes"]}, before_send).get("Customer")
+
+    def update(self, customer, before_send):
+        """Contact details of one linked customer, at the version just read."""
+        required = {"Id", "SyncToken", "sparse"}
+        contact = {"DisplayName", "PrimaryPhone", "PrimaryEmailAddr", "BillAddr"}
+        if (not isinstance(customer, dict) or not required < set(customer) or set(customer) - required - contact
+                or customer["sparse"] is not True):
+            raise customer_publications.failure("invalid_request", "Use a reviewed customer contact update.", 400)
+        payment_attempts.reference(customer["Id"])
+        payment_attempts.reference(customer["SyncToken"])
+        return self.request("customer", None, customer, before_send).get("Customer")
 
 
 def decrypt_catalog_payload(ciphertext):
@@ -7872,6 +7883,8 @@ class GunnAireBackendHandler(BaseHTTPRequestHandler):
                 payload = json.loads(self.read_limited_body(32768).decode("utf-8"))
                 if not parts:
                     result = publisher.publish(session_id, payload)
+                elif parts == ["update"]:
+                    result = publisher.update(session_id, payload)
                 elif len(parts) == 2 and isinstance(payload, dict) and not payload:
                     identifier, action = parts
                     if action == "recover":

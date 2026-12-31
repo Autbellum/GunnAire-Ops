@@ -4082,15 +4082,22 @@ final class GunnAire_OpsUITests: XCTestCase {
             serviceDiagnostic.exists,
             "The second required form was not present in the current iPad accessibility viewport."
         )
-        let otherForms = app.staticTexts["Other and completed forms"]
-        for _ in 0..<3 where !otherForms.exists {
-            app.swipeUp()
-        }
-        XCTAssertTrue(otherForms.exists)
+        // Both starter forms for a service job are required and listed above, so
+        // no empty group is offered, and no other job type's form appears.
+        let unexpected = app.staticTexts.matching(NSPredicate(
+            format: "label == %@ OR label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS %@",
+            "Other and completed forms", "Repair Completion", "Replacement Commissioning", "Install Start-Up"
+        ))
         let workEvidence = XCTAttachment(screenshot: app.screenshot())
         workEvidence.name = "Required service forms in the job work stage"
         workEvidence.lifetime = .keepAlways
         add(workEvidence)
+        // Rows load as they scroll into view, so look at each position.
+        for _ in 0..<3 {
+            XCTAssertEqual(unexpected.count, 0)
+            app.swipeUp()
+        }
+        XCTAssertEqual(unexpected.count, 0)
     }
 
     @MainActor
@@ -7434,6 +7441,52 @@ final class GunnAire_OpsUITests: XCTestCase {
         add(capture)
         app.navigationBars["Customer sync review"].buttons.element(boundBy: 0).tap()
         XCTAssertTrue(app.navigationBars["Edit Customer"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testEditedCustomerAddressAsksAboutTheServiceLocationAndIsSaved() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-enableSplashVideo", "NO",
+            "-disableCloudKitForTesting",
+            "-uiTestAuthenticatedAdmin",
+            "-uiTestSeedCollectibleJob"
+        ]
+        app.launch()
+
+        revealSidebarDestination("Customers", in: app).tap()
+        XCTAssertTrue(app.navigationBars["Customers"].waitForExistence(timeout: 10))
+        let record = app.buttons["OpenCustomerRecord-A1000000-0000-4000-8000-000000000001"]
+        for _ in 0..<5 where !record.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(record))
+        record.tap()
+
+        let editor = app.navigationBars["Edit Customer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        let phone = app.textFields["CustomerRecordPhone"]
+        for _ in 0..<4 where !phone.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(phone))
+        replaceText(in: phone, with: "555-0177")
+        let address = app.descendants(matching: .any)["CustomerRecordAddress"].firstMatch
+        XCTAssertTrue(waitForHittable(address))
+        replaceText(in: address, with: "40 Oak Ave, Durham, NC 27701")
+        editor.buttons["Save"].tap()
+
+        let question = app.alerts["Update the service location too?"]
+        XCTAssertTrue(question.waitForExistence(timeout: 5))
+        question.buttons["Update Both"].tap()
+        XCTAssertTrue(app.navigationBars["Customers"].waitForExistence(timeout: 10))
+
+        for _ in 0..<5 where !record.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(record))
+        record.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        for _ in 0..<4 where !phone.isHittable { app.swipeUp() }
+        XCTAssertEqual(phone.value as? String, "555-0177")
+        XCTAssertEqual(address.value as? String, "40 Oak Ave, Durham, NC 27701")
+        app.segmentedControls["CustomerProfileWorkspacePicker"].buttons["Systems"].tap()
+        XCTAssertTrue(app.staticTexts["40 Oak Ave, Durham, NC 27701"].waitForExistence(timeout: 5))
     }
 
     @MainActor

@@ -319,6 +319,8 @@ final class AutomaticOutboundSync {
     private var completions: [DocumentKey: [(Result<String, Error>) -> Void]] = [:]
     private var currentKey: DocumentKey?
     private var running = false
+    /// A saved document or catalog record is being published right now.
+    var isPublishing: Bool { running }
     private var queueContainer: ObjectIdentifier?
     private var queueStamp: CompanyWorkspaceOperationStamp?
     private var queueRealmID: String?
