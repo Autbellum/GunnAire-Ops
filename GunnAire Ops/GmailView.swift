@@ -1293,6 +1293,7 @@ private struct GmailComposeView: View {
                     Text(savedContent == content ? "Draft saved on this device." : "Saving draft…")
                         .font(.footnote).foregroundStyle(.secondary).padding()
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.thinMaterial)
                         .accessibilityIdentifier("MailDraftSaveStatus")
                 }
             }

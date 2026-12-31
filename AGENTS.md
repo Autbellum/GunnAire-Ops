@@ -282,3 +282,8 @@ at the start of every turn; append to it rather than rewriting it.
   which needs server routes production does not have and new CloudKit fields. It also fixes the
   Technician Availability crash; PR #102 still has that crash. `generated/release-2026123001.sh`
   archives this branch directly, so main does not have to change first.
+- 2026-12-31 Claude (cloud): build 2026123101 adds PR #114's display fixes to build 2026123001
+  (PR #113): seven sheets keep their minimum width on iPad and Mac only, New Service Call uses
+  system colors, Add Work Log and Take Payment get readable labels, the iPhone sidebar's "Verify
+  business access" checks again, and the mail draft status has a background. PR #114's hood fix
+  does not apply here (no hood editor), and PR #113 already has its Technician Availability fix.
