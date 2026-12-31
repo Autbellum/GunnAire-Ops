@@ -56,6 +56,8 @@ class NativeWorkflowShardTests(unittest.TestCase):
             "testEquipmentEditorUsesProgressiveDisclosureInTheCustomerRecord",
             "testPendingEstimateRequiresTraceableCustomerApprovalEvidence",
             "testAdministratorCreatesAndRetiresCompactRecurringTechnicianHours",
+            "testAdminCanChooseRepairAndReplacementAsDistinctWorkTypes",
+            "testAdministratorRecordsAppendOnlyWorkAndReviewsTheCustomerSummary",
         ):
             self.assertIn(name, declared)
         self.assertEqual(len(declared), len(set(declared)))
