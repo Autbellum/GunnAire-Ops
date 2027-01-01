@@ -1718,6 +1718,86 @@ at the start of every turn; append to it rather than rewriting it.
   and invoice composer bundle editing), but its tree is identical to PR #28 head 63ec8a4, which
   passed all three native jobs (run 37391841664). Eric runs the script on the Mac after merging.
 
+- 2026-10-10 Claude, branch `fix/settled-field-value-after-typing-20261010` off main `22a78b4`:
+  ported ONLY the post-typing field-settle fix out of PR #27, at Eric's instruction, because the
+  defect is on main as well and PR #27 may be abandoned.
+  **Why this belongs on main, not just on that branch.** The 2026-10-11 entry above records that
+  main `6e27407` CI failed two iPad UI tests, one of them the invoice-composer bundle-editing
+  journey. That is the `submitKeyboard: true` sibling of the test PR #27's shard 0 failed, and
+  main's `enterQuantity` is byte-identical to the version that failed there — verified by
+  comparison, not assumed. So the sampling defect is main's too.
+  **What the failure is.** `CatalogBundleQuantityEditor` seeds its `@State` from
+  `String(snapshot.quantity)` with `quantity` a `Double`, so the field opens holding `"1.0"`.
+  `enterQuantity` sends one `typeText` carrying three deletes plus `"2"`, then reads the value
+  once. The observed `"1"` is `"1.0"` with two of those four keystrokes applied: the sequence read
+  mid-flight. Timing confirms it — the failing read came 0.3 s after the synthesize event, the
+  passing read on the same shard came 1.26 s after it.
+  **Fix:** a bounded `settledValue(of:equals:)` modelled on `waitForHittable`. It returns the
+  moment the field settles and then reads the value again, so a field that reaches the expected
+  text and then changes still fails the caller's own unchanged assertion. Applied to all eight of
+  main's post-typing reads in one pass — both `enterQuantity` paths, `replaceText`'s decision read
+  (at 3 s, since there it only chooses whether the existing fallback is needed and a mid-flight
+  read would also size its delete count against a partial value), the Mail subject, the
+  shared-time worker reference, the inventory hardware draft before and after keyboard teardown,
+  and the inventory per-key entry after Command-A. One pass rather than one per CI failure, for
+  the reason the 2026-09-25 and 2026-09-30 entries record.
+  Main's set is a subset of PR #27's thirteen: main has no `replaceInventoryQuantityText` and no
+  per-key assertion loops, so `settledClearedValue` was deliberately NOT ported — it would have
+  been dead code here.
+  NOTHING WEAKENED: `XCTAssert` 2755 and `XCTFail` 0 before and after, 186 test methods before and
+  after, and every removed line is a value *read* feeding an unchanged comparison. No assertion,
+  message, test, exclusion or expected failure was touched, and no app source was touched.
+  Verified: `swiftc -frontend -parse` exit 0 (iOS simulator target); `git diff --check` clean;
+  15/15 workflow-shard and native-execution contract tests pass. All five affected tests are
+  already explicit CI selectors on main's workflow and span both shards (indices 55, 56, 57, 62,
+  63), so CI exercises this directly.
+  NOT RUN HERE: CoreSimulator is unreachable from this session's sandbox ("Unable to discover any
+  Simulator runtimes", "Operation not permitted"), the same wall recorded on 2026-09-22, so no UI
+  test was executed. CI on this branch is the gate. The sandbox was not bypassed.
+  LIMIT: this makes the tests sample a settled field instead of a mid-flight one. It does not
+  explain why propagation sometimes exceeds a second on a loaded runner — the same unexplained
+  slowness behind the animation-quiescence waits open since 2026-09-22. The other failure in that
+  main run, the inventory offline-setup hang, is NOT addressed here and is a separate problem.
+
+- 2026-10-11 Claude, PR #101 first CI result and the two follow-up fixes. Mac, Python 3.13 and
+  Python 3.14 passed; both iPad shards failed once each. **The settle fix did what it was for:**
+  `testEstimateBundleComposerSavesEditsWithKeyboardActive` passed,
+  `testInvoiceComposerBrowsesCategoriesEditsRepeatedBundleMembersAndSavesOriginal` passed, and
+  `testAdministratorCreatesInventoryOfflineAndReopensExactSetup` passed — the last two are exactly
+  the pair main's own `6e27407` run failed. Direct measurement of the mechanism, from the shard 1
+  log: after `Type '3'` at t=94.37 s the settle polled until t=98.93 s, so that field genuinely
+  took about 4.5 s to propagate and the old single read would have failed immediately.
+  **Failure 1, shard 1 — `testBundleComposerSavesAfterHardwareKeyboardSelectAll` at
+  `waitForHittable(save, timeout: 4)`. Proven pre-existing, not caused by this branch.** Main's
+  `6e27407` shard 1 failed the *identical assertion* at its line 5144, which is this line minus the
+  26 lines the settle helper added above it; it failed there in the sibling composer variant. So the
+  defect belongs to the shared line, not to a variant, and it rotates between the three
+  `exerciseBundleComposer` journeys with load. The log shows the 4 s being eaten by the wait's own
+  evaluation cost rather than an unready control — `Checking existence of Keyboard` at t=113.09 s
+  then two retries at t=115.42 s, bound expired about t=116. The hardware variant also still has the
+  keyboard up at this point, so `waitForHittable`'s keyboard-overlap branch runs here; the
+  2026-09-25 entry kept this site at 4 s on the reasoning that it has "no keyboard transition before
+  it", and that reasoning is now refuted by evidence for at least the hardware variant. Removed the
+  override, so it uses the 10 s default the helper already carries for precisely this reason. This
+  was the last pinned `waitForHittable` override in the file; the remaining two are a deliberate 1 s
+  fast probe and an existing 10 s.
+  **Failure 2, shard 0 — `testExistingQuickBooksLinkReviewCancelsAndReturnsToManagement` at
+  `requireSelection`'s 8 s wait.** Attribution checked rather than assumed: the enclosing
+  `exerciseExistingQuickBooksLinks` contains ZERO calls to `replaceText`, `enterQuantity`,
+  `settledValue`, `typeText` or `typeKey`, so no code this branch changed runs in that test. It
+  passed on main at 36.438 s and failed here at 37.85 s, so it sits on the margin. Measured poll
+  cost is about 2 s per evaluation, so 8 s bought roughly four samples. Raised to 10 s, the bound
+  this file has already adopted twice on CI evidence. This is ONE occurrence, weaker evidence than
+  failure 1, and it is recorded as such; the assertion is untouched, so a selection that never
+  registers still fails rather than passing slowly.
+  DELIBERATELY NOT SWEPT: the file holds 33 `XCTWaiter.wait` bounds between 2 and 12 seconds.
+  Raising them wholesale is the unbounded, unverifiable churn the 2026-09-25 entry warned about and
+  a real risk to the shard budget, since every wait that would have failed fast then fails slowly.
+  Only the two sites CI actually failed were changed.
+  NOTHING WEAKENED: `XCTAssert` 2755 and `XCTFail` 0 before and after, 186 test methods before and
+  after. Both changed lines keep their assertion; only the bound moved. No app source touched.
+  Verified: `swiftc -frontend -parse` exit 0; `git diff --check` clean. CoreSimulator is still
+  unreachable from this sandbox, so CI on PR #101 remains the gate.
 - 2026-10-15 Codex isolated release integration complete locally: preserved both AGENTS histories and integrated main 22a78b4/build2026101101 into PR99 f4866a3 without a merge commit/publication. Strict metadata JSON bounds, ASCII Content-Length and two concurrent document uploads; real boundary/readback/503/cleanup tests included. Full Backend1454/1454, native iPad units3064/3064, Tools94/94 and fresh iPad/iPhone screenshot tests1/1 each passed; twelve exact-size/non-alpha PNGs visually reviewed and hashed in current manifest. Local Release archive and distribution export succeeded; IPA signature/production APNs/CloudKit/nondebuggable entitlements verified. Strict release preflight45pass/4warn/1fail retains development-signed archive failure, while exported IPA is Apple Distribution signed. Local aggregate8-upload fixture RSS442.8MiB before/180.2MiB after, with rejected work successfully retried; not Render incident proof. No push/merge/deploy/upload, production/device/provider mutation or credential change. Claims released; evidence in parent task directory.
 
 - 2026-10-15 Codex download bounds claim: isolated backend-only successor to frozen release candidate; claim Backend/gunnaire_backend.py, Backend/README.md and new Backend/test_download_capacity.py. Preserve authenticated original-content proof and revocation checks; shared admission cap held through response across general/staff download routes. No changes to frozen release tree, native app, deployment or signing.
@@ -1793,3 +1873,37 @@ at the start of every turn; append to it rather than rewriting it.
 - 2026-11-02 Codex completes local maintenance suppression claim: 18 synthetic maintenance regressions pass; full backend 1494 and tooling 109 pass. Six initial red tests exposed session writes, remote fallback, worker starts and route admission; corrected startup fixture configuration/resource-cleanup failures are retained. Opt-in policy denies unsafe routes before auth/claims and guards provider/token/job boundaries; default behavior remains covered by existing suites. Explicit schema initialization remains permitted, with administrator upsert skipped only in maintenance; subsequent backend DB scopes are read-only. Normal initializer AST differs only by SQL indentation after removing the maintenance guard, retaining prior populated migration/rollback evidence. Native/workflows/resource gates unchanged. No production access, configuration, providers or private backup handling. Claims released for source/privacy review and approved isolated-branch validation; hosted results pending, no deployment approval.
 
 - 2026-12-30 Claude fixes what the Dec 30 simulator screen capture of ce60911a found. Technician Availability swipe buttons no longer claim a destructive role, since they only open a confirmation sheet. Hood fan editors bind by fan ID. Add Work Log and Take Payment get readable labels. New Service Call uses system colors in light mode. The iPhone sidebar "Verify business access" now checks again. Seven sheets keep their minimum width on iPad and Mac only. The mail draft status gets a background. The retire-shift UI test joins the iPad shards. Not built locally (no Swift here); hosted CI is the gate. No merge, deployment or provider change.
+
+- 2027-01-01 Claude, PR #101 refreshed against current `main` (`b8ec942`) at Eric's
+  instruction, after the same day's PR #27 merge confirmed the defect is still live on main.
+  PR #101 had sat open and unmerged since 2026-10-11 and GitHub reported it `dirty`.
+  Merged `origin/main` into its branch — no rebase, no force-push, `main` not pushed, its two
+  original commits (`a3b2cdf`, `f2cc531`) intact. Two conflicts, both expected.
+  **`GunnAire_OpsUITests.swift`:** set to the content validated hours earlier on the PR #27
+  merge (`66afdd4`), which is main's current file plus the settle work and nothing else -
+  verified as exactly 69 changed lines against `origin/main`: two helper definitions
+  (`settledValue(of:equals:)`, `settledClearedValue(of:)`) and nine post-typing reads
+  converted. This is deliberately NOT the stale October port: main's copy of this file has
+  moved a long way since, so the transformation was re-applied to main's current text rather
+  than merged from a three-month-old branch. The mid-flight-read sites on main are therefore
+  fixed in main's own idiom, including main's `replaceInventoryQuantityText` and its real
+  `ClearBundleQuantity`/`ClearBundleMemberQuantity` paths, which did not exist in October.
+  **`AGENTS.md`:** append-only, both histories kept verbatim, this branch's two entries then
+  main's; only the markers removed. Note the marker here read `>>>>>>> origin/main` rather
+  than a SHA, because the merge named a ref.
+  Checks: `swiftc -frontend -parse` passes against iPhoneSimulator26.5; 20/20 workflow-shard
+  and native-execution contract tests pass; all 88 CI-declared selectors resolve to a `func`;
+  `git diff --check` clean; no markers. NOTHING WEAKENED: `XCTAssert` 2989, `XCTFail` 11 and
+  200 test methods, each identical to main - `settledValue` replaces a read, never an
+  assertion, and adds no test.
+  Two environment limits worth recording, both the sandbox rather than the product.
+  `git worktree add` cannot run here at all (`.git/worktrees`: Operation not permitted), so
+  this was done by switching the shared checkout onto a branch at PR #101's exact head and
+  switching back afterwards; that was safe only because the PR #27 branch was clean and fully
+  pushed first. `git worktree add -B` also leaves a stray local branch behind when it fails
+  on the `.git/config` write, which is how `pr101-refresh` came to exist. And CoreSimulator
+  remains unreachable, as since 2026-09-22, so no UI test ran here and CI on PR #101 is the
+  gate.
+  What this leaves: `settledValue` now exists on PR #101 against current main and on the
+  PR #27 branch. Main still has none of it, so the defect stays live on `main` and on every
+  branch cut from it until #101 merges. That merge is Eric's: `main` deploys production.
