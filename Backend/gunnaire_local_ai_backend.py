@@ -366,7 +366,10 @@ class GunnAireLocalAIBackendHandler(backend.GunnAireBackendHandler):
 
 
 def main() -> None:
-    backend.initialize_runtime(start_estimates=False)
+    # This entrypoint can be the only server process, so it runs the same
+    # background workers as the canonical one. Estimate claims are leased in
+    # SQLite, so a second process never claims the same job.
+    backend.initialize_runtime()
     server = BoundedBusinessServer((backend.HOST, backend.PORT), GunnAireLocalAIBackendHandler)
     print(f"GunnAire backend with local-first AI listening on http://{backend.HOST}:{backend.PORT}")
     print(f"Service version: {backend.SERVICE_VERSION}")

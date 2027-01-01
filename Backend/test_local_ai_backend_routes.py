@@ -104,7 +104,7 @@ class LocalAIBackendRouteTests(unittest.TestCase):
         request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         return urllib.request.urlopen(request, timeout=5)
 
-    def test_only_primary_entrypoint_starts_estimate_worker(self):
+    def test_both_entrypoints_start_every_background_worker(self):
         with mock.patch.object(backend, "start_push_delivery_worker") as push, \
                 mock.patch.object(backend, "start_backup_worker") as backup, \
                 mock.patch.object(backend, "start_billing_estimate_worker") as estimate, \
@@ -112,9 +112,9 @@ class LocalAIBackendRouteTests(unittest.TestCase):
                 mock.patch.object(backend, "BoundedBusinessServer"), \
                 mock.patch("builtins.print"):
             local_backend.main()
-            estimate.assert_not_called()
-            backend.main()
             estimate.assert_called_once_with()
+            backend.main()
+            self.assertEqual(estimate.call_count, 2)
             self.assertEqual(push.call_count, 2)
             self.assertEqual(backup.call_count, 2)
 
