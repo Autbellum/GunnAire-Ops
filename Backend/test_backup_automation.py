@@ -428,13 +428,14 @@ class BackupAutomationTests(unittest.TestCase):
                 with mock.patch.object(deployment_backend, "BoundedBusinessServer") as server, \
                         mock.patch.object(backend, "initialize_database", side_effect=lambda: order.append("db")), \
                         mock.patch.object(backend, "start_push_delivery_worker", side_effect=lambda: order.append("push")), \
+                        mock.patch.object(backend, "start_billing_estimate_worker", side_effect=lambda: order.append("estimates")), \
                         mock.patch.object(backend, "start_backup_worker", side_effect=lambda: order.append("backup")), \
                         mock.patch.object(backend, "configure_live_logging", side_effect=lambda: order.append("logging")):
                     server.return_value.serve_forever.return_value = None
                     with mock.patch("builtins.print"):
                         deployment_backend.main()
 
-        self.assertEqual(order, ["logging", "db", "push", "backup"])
+        self.assertEqual(order, ["logging", "db", "push", "estimates", "backup"])
         server.return_value.serve_forever.assert_called_once()
 
     def test_interval_default_stays_inside_the_readiness_target(self) -> None:
