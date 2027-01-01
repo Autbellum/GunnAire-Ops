@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import hashlib
 import re
+import sqlite3
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from urllib.parse import urlsplit
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
@@ -564,6 +566,89 @@ class CustomerInvoiceFetchTests(unittest.TestCase):
                     }),
                 )
                 self.assertFalse(verified)
+
+
+class CreateOrReuseAccountRaceTests(unittest.TestCase):
+    """Regression test for the create_or_reuse_account SELECT-then-INSERT race.
+
+    Two concurrent first-time sign-ins for the same new email both pass the
+    initial "does this account exist?" check before either has inserted a
+    row, so the loser's INSERT hits customer_accounts' UNIQUE(email)
+    constraint. That must resolve to reusing the winner's account, not an
+    unhandled sqlite3.IntegrityError.
+    """
+
+    def setUp(self) -> None:
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute(
+            """
+            CREATE TABLE customer_accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                phone TEXT,
+                link_status TEXT NOT NULL DEFAULT 'pending',
+                linked_customer_id TEXT,
+                linked_customer_quickbooks_id TEXT,
+                linked_customer_quickbooks_realm_id TEXT,
+                linked_customer_quickbooks_environment TEXT,
+                created_at TEXT NOT NULL,
+                linked_at TEXT,
+                linked_by TEXT
+            )
+            """
+        )
+
+    def tearDown(self) -> None:
+        self.connection.close()
+
+    def test_concurrent_first_time_signup_reuses_winners_account(self) -> None:
+        email = "race@example.com"
+        winner_id = str(uuid.uuid4())
+        real_find_account_by_email = customer_accounts.find_account_by_email
+        calls: list[str] = []
+
+        def racing_find_account_by_email(connection, lookup_email):
+            calls.append(lookup_email)
+            if len(calls) == 1:
+                # Simulate a second concurrent request's INSERT landing in the
+                # gap between this read and our own INSERT below.
+                connection.execute(
+                    """
+                    INSERT INTO customer_accounts(id, email, name, phone, link_status, created_at)
+                    VALUES (?, ?, 'Other Request', NULL, 'pending', ?)
+                    """,
+                    (winner_id, customer_accounts.normalized_email(lookup_email), customer_accounts.utc_now_iso()),
+                )
+                return None
+            return real_find_account_by_email(connection, lookup_email)
+
+        with mock.patch.object(customer_accounts, "find_account_by_email", side_effect=racing_find_account_by_email):
+            account_id = customer_accounts.create_or_reuse_account(
+                self.connection, email=email, name="Losing Request", phone="555-0100"
+            )
+
+        self.assertEqual(account_id, winner_id)
+        rows = self.connection.execute("SELECT * FROM customer_accounts").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], winner_id)
+        self.assertEqual(rows[0]["name"], "Other Request")
+
+    def test_unrelated_integrity_error_still_propagates(self) -> None:
+        self.connection.execute(
+            "INSERT INTO customer_accounts(id, email, name, phone, link_status, created_at) "
+            "VALUES ('fixed-id', 'taken@example.com', 'Existing', NULL, 'pending', 'now')"
+        )
+
+        def broken_find_account_by_email(connection, lookup_email):
+            return None
+
+        with mock.patch.object(customer_accounts, "find_account_by_email", side_effect=broken_find_account_by_email):
+            with self.assertRaises(sqlite3.IntegrityError):
+                customer_accounts.create_or_reuse_account(
+                    self.connection, email="taken@example.com", name="New Request", phone=None
+                )
 
 
 class TransactionalEmailTests(unittest.TestCase):

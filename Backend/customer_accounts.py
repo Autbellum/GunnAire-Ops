@@ -141,13 +141,22 @@ def create_or_reuse_account(connection: sqlite3.Connection, *, email: str, name:
     if existing is not None:
         return existing["id"]
     account_id = str(uuid.uuid4())
-    connection.execute(
-        """
-        INSERT INTO customer_accounts(id, email, name, phone, link_status, created_at)
-        VALUES (?, ?, ?, ?, 'pending', ?)
-        """,
-        (account_id, email, name, phone, utc_now_iso()),
-    )
+    try:
+        connection.execute(
+            """
+            INSERT INTO customer_accounts(id, email, name, phone, link_status, created_at)
+            VALUES (?, ?, ?, ?, 'pending', ?)
+            """,
+            (account_id, email, name, phone, utc_now_iso()),
+        )
+    except sqlite3.IntegrityError:
+        # Another request for this same new email won the race between our
+        # read above and this insert. Reuse its account rather than letting
+        # the UNIQUE(email) violation propagate as an unhandled 500.
+        existing = find_account_by_email(connection, email)
+        if existing is None:
+            raise
+        return existing["id"]
     return account_id
 
 
