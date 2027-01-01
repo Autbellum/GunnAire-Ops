@@ -126,6 +126,33 @@ struct GoogleServerConnectionTests {
         await c.authorize(features: [.mail])
         #expect(f.posts == 1)
     }
+    @Test func refusedPrepareDropsTheLocalRequestAndAsksForAFreshSignIn() async {
+        // The server checks that the business sign-in is recent before it
+        // stores anything, so a 403 means there is no request to continue.
+        let f = Fixture(); let c = f.controller(); await c.refresh()
+        f.onRequest = { path, method in
+            if method == "POST" && path == "/api/google/authorizations" {
+                throw GunnAireBackendError.server(statusCode: 403, message: "access_required")
+            }
+        }
+        await c.authorize(features: [.mail])
+        #expect(f.posts == 1); #expect(f.browserCount == 0)
+        #expect(f.saved == nil); #expect(c.pending == nil); #expect(c.attempt == nil)
+        #expect(c.message == GoogleServerConnectionError.freshSignIn.localizedDescription)
+        f.onRequest = { _, _ in }
+        await c.refresh()
+        #expect(c.pending == nil)
+        #expect(c.message != GoogleServerConnectionError.notFound.localizedDescription)
+    }
+    @Test func requestUnknownToTheServerFromAnEarlierSignInSaysToCancel() async {
+        let f = Fixture()
+        f.saved = .init(id: UUID(), scope: f.scope, action: .authorize, features: [.mail], sessionFingerprint: "earlier-session")
+        let c = f.controller(); await c.refresh()
+        #expect(c.message == GoogleServerConnectionError.notStarted.localizedDescription)
+        #expect(!c.canContinue)
+        await c.cancelApproval()
+        #expect(f.saved == nil); #expect(c.pending == nil)
+    }
     @Test func storageFailurePreventsAllNetworkAndBrowserWork() async {
         let f = Fixture(); let c = f.controller(); await c.refresh(); f.storageAvailable = false
         let previous = f.requests.count

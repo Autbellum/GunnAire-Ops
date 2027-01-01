@@ -18,15 +18,17 @@ enum GoogleServerFeature: String, Codable, CaseIterable, Identifiable {
 }
 
 enum GoogleServerConnectionError: Error, LocalizedError, Equatable {
-    case access, storage, changed, invalid, unavailable, notFound, cancelled, presentation, network
+    case access, freshSignIn, storage, changed, invalid, unavailable, notFound, notStarted, cancelled, presentation, network
     var errorDescription: String? {
         switch self {
         case .access: "Sign in again with your approved business account, then reopen Google Access."
+        case .freshSignIn: "Connecting Google needs a recent sign-in. Sign out of the app, sign back in, then connect Google within 10 minutes. Nothing was started."
         case .storage: "The saved approval could not be secured. Nothing was discarded. Reopen Google Access to try again."
         case .changed: "This request or account changed. Check its status before continuing."
         case .invalid: "The server reply could not be verified. Check the original request before trying again."
         case .unavailable: "Shared Google access is not available on the business server yet. Your device connection is unchanged."
         case .notFound: "The server has not confirmed this request. Continue the original approval or cancel it."
+        case .notStarted: "The server has no record of this request, and it can't be continued from this sign-in. Cancel it, then connect Google again."
         case .cancelled: "Google approval was cancelled."
         case .presentation: "Open this app in the foreground to continue with Google."
         case .network: "Could not confirm the result. Check the connection, then check this request's status."
@@ -253,7 +255,14 @@ final class GoogleServerConnectionController: ObservableObject {
                 } else { message = "Disconnection is not confirmed. Check again or retry the original disconnection." }
                 return
             }
-            let result = try await request(GoogleServerAttempt.self, path: "/api/google/authorizations/" + original.id.uuidString.lowercased())
+            let result: GoogleServerAttempt
+            do {
+                result = try await request(GoogleServerAttempt.self, path: "/api/google/authorizations/" + original.id.uuidString.lowercased())
+            } catch GunnAireBackendError.server(let status, _) where status == 404 && original.sessionFingerprint != deps.sessionFingerprint {
+                // Only the sign-in that made a request can continue it, so say
+                // plainly that cancelling is the way forward.
+                throw GoogleServerConnectionError.notStarted
+            }
             try result.validate(scope: deps.scope, record: original)
             guard try read() == original else { throw GoogleServerConnectionError.changed }
             attempt = result
@@ -314,7 +323,18 @@ final class GoogleServerConnectionController: ObservableObject {
         let deps = try checked()
         guard record.sessionFingerprint == deps.sessionFingerprint, try read() == record else { throw GoogleServerConnectionError.changed }
         let body = try JSONEncoder().encode(PrepareBody(id: record.id, companyID: record.scope.companyID, features: record.features))
-        let response = try await request(GoogleServerPrepared.self, path: "/api/google/authorizations", method: "POST", body: body)
+        let response: GoogleServerPrepared
+        do {
+            response = try await request(GoogleServerPrepared.self, path: "/api/google/authorizations", method: "POST", body: body)
+        } catch GunnAireBackendError.server(let status, _) where status == 401 || status == 403 {
+            // The server checks the business sign-in (it must be under 10
+            // minutes old) before it reads or stores anything, so a refused
+            // prepare leaves no request to continue. Keeping the local copy
+            // would later show "The server has not confirmed this request".
+            if try read() == record { try replace(record, with: nil) }
+            attempt = nil
+            throw GoogleServerConnectionError.freshSignIn
+        }
         let url = try response.validatedURL(record: record)
         guard try read() == record else { throw GoogleServerConnectionError.changed }
         do {
