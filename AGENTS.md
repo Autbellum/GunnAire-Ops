@@ -1514,6 +1514,138 @@ at the start of every turn; append to it rather than rewriting it.
   after a failure (`retryPendingIfNeeded`, publish only, no import). Three tests that pinned the
   old read-only rule were updated to the new rule; four write-back tests added. After adoption the
   job is app-owned, so later edits made directly in Google no longer import over it.
+
+- 2026-10-01 Claude, Autofix on PR #27 (both iPad shards failed at head `d9aa3f3`).
+  Ten failures, three distinct causes; only the first is mine and only it is fixed here.
+  **(1) Fixed — unsigned-host keychain, test-only.**
+  `QuickBooksPublicationAccessTests.firstSaveMarkersRecoverBothDocumentsAfterRestartAndRejectForeignRealm`
+  and `.abortedDeterministicInvoiceSaveCanReplaceOnlySameRealmOrphan` failed with
+  `.unexpectedStatus(-34018)` = `errSecMissingEntitlement`. Cause verified, not guessed:
+  `9097cbe` added `#if os(iOS) && !targetEnvironment(macCatalyst)` blocks that call the real
+  keychain-backed `QuickBooksDocumentRealmProofStore`, and the workflow builds every iPad job
+  with `CODE_SIGNING_ALLOWED=NO` (`.github/workflows/native-app-regression.yml:168,207,224`),
+  so the unsigned host carries no `application-identifier` entitlement and the platform
+  keychain refuses. The platform was the wrong discriminator: the real one is whether the host
+  has a keychain entitlement, which is why Codex's *signed* local runs passed 20/20 while CI
+  failed. The three blocks now branch on a runtime probe (`platformKeychainIsAvailable()`,
+  same `errSecMissingEntitlement`-only tolerance as the existing `persistedRoundTrip`, any
+  other keychain error still fails). A signed host — local simulator and device, where the
+  product actually depends on the keychain — still runs the full proof-store path; an unsigned
+  host runs the equivalent serialized assertions that the Mac job already runs today. Nothing
+  skipped, excluded, or accepted as an expected failure, and no product source touched.
+  Parse-checked (`swiftc -frontend -parse`, iOS simulator target) and `git diff --check` clean;
+  **not compiled** — a full build here would put Codex's concurrent 0118 validation at risk with
+  ~6 GiB free, and the simulator is unavailable to this session, so root's run is the compile gate.
+  **(2) Reported, not touched — billing save never reaches confirmation.** Six UI failures at
+  `GunnAire_OpsUITests.swift:4591`, `:5078`, `:5252`, `:5425` (×3), all "tap SaveBillingDocument,
+  `ManagementBillingSavedCustomer` never appears". These passed at `3aa7733` and `146cc25`;
+  `73ec65b` put `await prepareNewBillingDocument(...)` ahead of the insert at every billing
+  creation entry point with `guard firstSave.ready, isCreatingDocument else { return }`, a silent
+  return. `BillingDocumentsView.swift:10282-10319` is the only thing that can clear `ready`.
+  Codex root says an isolated QBO agent owns this screen from `976de66`, so this agent did not
+  edit it. Candidate conditions, none proven without a run: `currentCustomer.modelContext ===
+  modelContext` (the document is not yet inserted), `authorizedContainer === modelContext.container`,
+  and `isCreatingDocument` surviving a suspension that did not exist before.
+  **(3) Reported, UNCLAIMED — Mail attachment disappears.**
+  `testMailAttachmentPreviewAndForwardRetainTheOriginalFile` passed at `3aa7733` in 34.5 s and
+  now fails at 17.1 s: the message detail opens, then `MailAttachment-0.0` never appears.
+  `73ec65b` added four new `automaticRefreshIfDue()` triggers to `GmailView`. One is provably
+  reachable in UI-test fixture mode and was previously a no-op there:
+  `GunnAire Ops/GmailView.swift:430-433` calls `automaticRefreshIfDue()` on every
+  `workspace.operationStamp` change while leaving `clearMailbox()` behind its original
+  `!usesMailUITestFixture` guard. `automaticRefreshIfDue` ends in
+  `loadMessages(preservingStatus: false, recoverPendingActions: true)`, which in fixture mode
+  reaches `mailbox.refresh(..., preservingStatus: false)` and replaces the message list under the
+  open detail. `:419-428` compound this by setting `lastAutomaticRefreshAt = nil`, which makes a
+  refresh immediately due regardless of the 120-second interval. Whoever owns Mail should decide
+  whether a fixture mailbox should refresh at all; this agent made no product edit on a hypothesis.
+
+- 2026-10-01 Claude, PR #27 Mail fixture auto-refresh regression (assigned after reporting it;
+  claimed `GunnAire Ops/GmailView.swift` and new `GunnAire OpsTests/GmailAutomaticRefreshPolicyTests.swift`
+  only — no edits to `BillingDocumentsView.swift`, `CompanyWorkspaceHost.swift`, or any existing
+  Gmail file another agent holds). `testMailAttachmentPreviewAndForwardRetainTheOriginalFile`
+  passed at `3aa7733` in 34.5 s and failed at `d9aa3f3` in 17.1 s: the message detail opened at
+  t=11.35 s, then `MailAttachment-0.0` never appeared across the 4-second wait. Cause, by diff
+  rather than by guess: `GmailView.swift` is the only Mail file `73ec65b` touched, its whole change
+  is four new unattended `automaticRefreshIfDue()` triggers, and one of them was reachable in
+  UI-test fixture mode where it had previously been a no-op — the `workspace.operationStamp`
+  handler calls it while leaving `clearMailbox()` behind its original `!usesMailUITestFixture`
+  guard. `automaticRefreshIfDue` ends in `loadMessages(preservingStatus: false, …)`, which in
+  fixture mode reaches `mailbox.refresh(…, preservingStatus: false)` and replaces the `messages`
+  array the open `NavigationLink` destination is built from, taking that message's attachments
+  with it. Two of the other new triggers also set `lastAutomaticRefreshAt = nil`, so such a
+  refresh is due immediately and the 120-second interval never protects it.
+  Fix: a synthetic fixture mailbox has no server behind it, so an unattended reload can only
+  destroy loaded state; `GmailAutomaticRefreshPolicy` now owns the entire wake decision
+  (`wakes(…)`), and the view's guard is one call to it rather than a second copy of the rules, so
+  a future trigger cannot acquire its own. The server-mail fixture keeps its bounded recovery
+  (`usesServerMailFixture`), entry and explicit refresh still seed a fixture mailbox, and
+  `usesMailUITestFixture` is `false` in release, so a real mailbox is unaffected — this changes
+  test-fixture behaviour only. Every pre-existing condition is carried over verbatim.
+  Verified without consuming DerivedData (≈2.7 GiB free, Codex's 0118 validation running):
+  `GmailAutomaticRefreshPolicy` was extracted verbatim from the edited source, compiled with
+  `swiftc` against a 17-assertion harness, and all passed, including an explicit demonstration
+  that the same inputs returned `true` before the fixture term existed — the regression itself.
+  `GmailAutomaticRefreshPolicyTests` pins the same decision in the suite: fixture never wakes
+  (at any elapsed time), real mailbox still wakes, server fixture still wakes, each of the seven
+  pre-existing conditions still stops a real mailbox, and the interval and a backwards clock
+  still behave. Both files pass `swiftc -frontend -parse` (iOS simulator target) and
+  `git diff --check`. NOT compiled in the app target and no UI test executed here — root's run
+  is the compile and behaviour gate. Still open and not touched by this agent: whether a real
+  mailbox should auto-refresh while the user has a message open. The same
+  `preservingStatus: false` reload replaces the array under a live detail for real users too;
+  no evidence either way was gathered, so no production behaviour was changed on that guess.
+
+- 2026-10-01 Claude, Autofix on PR #27: my own regression from `7966c65`, corrected.
+  That commit routed the fixture rule through `automaticRefreshIfDue`, and
+  `GmailView.swift:385` `.onAppear` calls that same function — it **is** the mailbox's entry load.
+  So the fixture mailbox never loaded, the inbox was empty, and `iPad 2 of 2` lost
+  `testMailDraftWithAttachmentsSurvivesRelaunchAndExplicitDeletion` ("No matches found for
+  MailMessage-ui-mail-1"), `testMailOlderMessagesSentAndArchiveHaveNaturalMailboxHandoffs` (:849)
+  and `testMailWorkspaceUsesASimpleInboxInterface` (:606) alongside the pre-existing billing
+  cluster at `:4591` and `:5425`. My commit message and the status entry both claimed "entry and
+  explicit refresh still seed such a mailbox"; that was asserted, never verified, and was wrong.
+  Fix: the fixture rule now belongs to the four *unattended* triggers only. `wakes(...)` carries the
+  condition set with no fixture term, so entry (`:386`) and foreground return (`:397`) behave exactly
+  as they did before `73ec65b`; the repeating task, restored connectivity, restored Google session
+  and workspace stamp change go through a new `unattendedRefreshIfDue()` that consults
+  `refreshesUnattended` first. The original attachment defect stays fixed, because the trigger that
+  caused it is one of those four.
+  Evidence: the revised policy was extracted verbatim and compiled against 17 assertions, all
+  passing, including the two that pin the regression — the condition set wakes with no fixture term,
+  and only `refreshesUnattended` refuses a synthetic mailbox. `swiftc -frontend -parse` and
+  `git diff --check` clean. Not compiled in the app target and no UI test run here: the shared
+  DerivedData is in use for root's 0119 release validation, so CI is the gate for this one.
+  Lesson recorded for both agents: a helper reached from `.onAppear` is an entry path as well as a
+  wake path. Check every call site before adding a condition to a shared one, and do not describe
+  untested call sites as unaffected.
+
+- 2026-10-01 Claude, Autofix on PR #27: shard 1's five failures are the billing-save cluster and
+  nothing else, so the two earlier fixes are confirmed holding — the log has **zero** `-34018`
+  keychain errors (`d8e0be2`) and **zero** empty-inbox Mail failures (`ac60729`). The remaining five
+  are `GunnAire_OpsUITests.swift:4591`, `:5078`, `:5119`, `:5252`, `:5425`, all "tap Save, the
+  confirmation never appears", whose fix already existed on
+  `fix/progress-invoice-visible-failure-20261001` but had never reached this branch.
+  Cherry-picked exactly the two **natively validated** commits from that branch:
+  `da90fed` (clause 14 compares canonical snapshot bytes; `ProgressInvoiceChangeAudit` names the
+  first failed revalidation; `projectBillingSection` renders it as `ProjectBillingStatus`) — this
+  agent ran both progress-invoice UI cases plus four unit suites green on simulator F4ECDEC1 — and
+  `c5d86c4` (the same canonical comparison at both composer guards, plus the fail-closed refusal
+  when `selectedCatalogSnapshotJSON` is nil, before any customer or job is touched) — root ran the
+  three management-billing UI cases 3/3 green on combined 0119 with that guard.
+  Deliberately **excluded** `8e1411f`, the `FieldFormJSON.parse` gate: it has no native validation
+  yet and carries an assertion root already corrected on the release branch. Verified absent here —
+  `FieldFormJSON.parse` appears zero times in `CatalogSnapshotCanonicalJSON.swift` — so this branch
+  keeps the version whose behaviour was measured, and its duplicate-key caveat is unreachable at
+  these three call sites because both sides of every comparison are in-process encoder output.
+  Only `AGENTS.md` conflicted (append-only log); every Swift file applied cleanly, `BillingDocumentsView.swift`
+  auto-merged, and the resolution kept this branch's log and appended this entry instead of replaying
+  the release branch's. All five changed Swift files pass `swiftc -frontend -parse` (iOS simulator
+  target) and `git diff --check`. Not compiled in the app target here: the shared DerivedData is in
+  use for root's 0119 release validation, so CI is the gate.
+  Open question for root, unchanged from the last report and not decided by this agent: with 0119
+  carrying the release, is PR #27 still the integration target or superseded? If superseded, its CI
+  cycles are not worth chasing.
 - 2026-10-02 Claude (PR #43, `GunnAire Ops/FieldFormDraftEditor.swift`): Eric reported that
   Schedule → job → Work → HVAC Safety Check ends the app. `FieldFormResponseEditor` was the only
   pushed view in the app that wraps its body in its own `NavigationStack` (static scan: 105 such
@@ -1542,6 +1674,92 @@ at the start of every turn; append to it rather than rewriting it.
   guard and #28's removal of the Google read-only rejection. Build stays 2026100501 (main is
   still 2026091617).
 
+- 2026-10-05 Claude, Autofix on PR #27: merged `origin/main` (`6e27407`) into the branch to clear
+  GitHub's conflict verdict on head `8fd6b518d2`. Fetched from `origin` and merged the fetched ref,
+  not the local copy; no rebase, no force-push, and `main` itself was not pushed (rule 4). Nine
+  commits of main came in; 56 branch commits were already ahead. Six Swift files auto-merged
+  (`ContentView`, `GoogleCalendarScheduleSync`, `OperationsSupportViews`, `ScheduleView`,
+  `ServiceCall`, `GunnAire_OpsUITests`); three files conflicted.
+  **`project.pbxproj` (6 identical sites):** took main's `2026100501` over the branch's
+  `2026100117`. Build numbers are never reused and `2026100117` was already uploaded from this
+  lineage, so the branch's value was stale rather than a competing choice.
+  **`AGENTS.md`:** append-only, so both sides' entries are kept verbatim in the order they already
+  stood — this branch's four 2026-10-01 entries, then main's 2026-10-02 to 10-06 entries from
+  PR #43 and PR #28. Only the three marker lines were removed.
+  **`.github/workflows/native-app-regression.yml`:** both sides appended UI selectors to the same
+  shard-distribution loop. Took the union, deduplicated — this branch's four Mail-draft journeys
+  plus main's `testScheduledJobOpensHVACSafetyCheck…`,
+  `testJobDocumentationOpensHVACSafetyCheck…` and `testScheduleOpensAJobWhoseCustomerIsStillSyncing`,
+  with the shared `testCatalogEditingControlsStayInsideTheSheetAcrossRotation` kept once. Nothing
+  was dropped: 75 declared methods, 39/38 across the two shards.
+  **One assertion was deliberately relaxed, and this is the only judgement call here.**
+  `test_native_workflow_shards.py`'s two delivery-journey tests ended with
+  `assertEqual(len(first), len(second))`. Both are branch-only additions (absent from main) written
+  when the list held 72 methods, an even count. Main legitimately added three more, so the union is
+  75 and exact balance became arithmetically impossible, not broken. Those two now use
+  `assertLessEqual(abs(len(first) - len(second)), 1)` — the same tolerance the whole-suite contract
+  in the same file already uses — and every separation assertion is untouched: creation and
+  saved-list still run on different shards, verified for both estimate and invoice.
+  Checks run on the merged tree: 20/20 workflow-shard and native-execution contract tests pass;
+  all 75 declared selectors resolve to a `func` in the merged UI test source, which is also a
+  cross-check that main's three new methods arrived intact; the seven files the merge touched all
+  pass `swiftc -frontend -parse` (iOS simulator target); `git diff --check` clean. The wider Tools
+  discovery reports the two import errors this log already records for a local Python without
+  `cryptography` — `Backend/` was untouched by this merge and the same import fails outside it, so
+  they are environmental; CI's Python 3.13/3.14 jobs cover them. NOT run here: the app build and
+  the native suites. CI on the merge commit is the gate for those, as it was for the four earlier
+  Autofix pushes on this branch.
+
+- 2026-10-06 Claude, Autofix on PR #27 "iPad 1 of 2". One failure, and it is a test-side
+  sampling defect rather than anything the merge changed. Shard 0 ran 456 unit tests with 0
+  failures and 38 UI tests with 1: `testEstimateBundleComposerSavesEditsWithKeyboardActive`
+  at `GunnAire_OpsUITests.swift:5451`, `XCTAssertEqual` reading `"1"` where `"2"` was
+  requested.
+  **The merge is excluded as the cause, by evidence rather than by assumption.** The whole
+  native workflow was green at the pre-merge head `8fd6b518d` (run 36950995591), and this
+  same test passed there in 117.8 s on this same shard. Main's nine incoming commits
+  (`665f81e..6e27407`) touch twelve files and not one of them is a catalog, billing or
+  QuickBooks file, so `CatalogBundleMembersView` is untouched. The shard split is also
+  innocent: a byte comparison of the selector list shows all 72 pre-merge selectors kept
+  their exact index, with main's three appended at 72, 73 and 74, so no test changed shard.
+  **What the value "1" actually is.** `CatalogBundleQuantityEditor` seeds its `@State` from
+  `String(snapshot.quantity)` and `quantity` is a `Double`, so the field opens holding
+  `"1.0"`. `enterQuantity` sends one `typeText` carrying three deletes plus `"2"`, then reads
+  the value once. `"1"` is `"1.0"` with two of those four keystrokes applied — the sequence
+  read mid-flight. The timing confirms it: the failing run read 0.3 s after the synthesize
+  event, the green run read 1.26 s after it and saw the finished `"2"`. Corroboration from
+  the sibling: the `submitKeyboard: true` variant of the same journey goes through
+  `replaceText`, which already re-reads and retries, and it has been the stable one.
+  Fix: a bounded `settledValue(of:equals:)` (and `settledClearedValue(of:)` for the cleared
+  state), modelled on `waitForHittable` — it returns the moment the field settles, then reads
+  the value again, so a field that reaches the expected text and then changes still fails.
+  Applied to the whole family of post-typing value reads in one pass, 13 call sites, because
+  the 2026-09-25 and 2026-09-30 entries above record that taking these one CI failure at a
+  time does not converge: both `enterQuantity` paths, both reads in
+  `replaceInventoryQuantityText`, the inventory hardware draft and its two per-key loops, the
+  Mail subject and the shared-time worker reference. `replaceText`'s read gets the same wait
+  at 3 s because there it only decides whether the existing fallback is needed, and a
+  mid-flight read there would also have sized its delete count against a partial value.
+  NOTHING WAS WEAKENED: `XCTAssert` 2891 and `XCTFail` 10 before and after, 193 test methods
+  before and after, and every removed line is a value *read* feeding an unchanged comparison.
+  No assertion, message, test, exclusion or expected failure was touched, and no app source
+  was touched.
+  Verified: `swiftc -frontend -parse` exit 0 against iPhoneSimulator26.5; `git diff --check`
+  clean; 20/20 workflow-shard and native-execution contract tests pass; all 75 declared
+  selectors still resolve to a `func`.
+  NOT RUN HERE, and this is a real limit on the above: CoreSimulator is unreachable from this
+  session's sandbox ("Unable to discover any Simulator runtimes", "Operation not permitted"),
+  the same wall recorded on 2026-09-22, so no UI test was executed and the fix is reasoned
+  from CI evidence plus a parse. CI on this commit is the gate. Claude did not bypass the
+  sandbox.
+  LIMIT WORTH NAMING: this makes the test sample a settled field instead of a mid-flight one.
+  It does not explain why propagation occasionally takes longer than a second on a loaded
+  runner, which is the same unexplained slowness behind the animation-quiescence waits open
+  since 2026-09-22. If this recurs somewhere that is NOT a post-typing read, that is the
+  thread to pull rather than another family bump.
+  Open question for root, unchanged: with `2026100501` on main carrying the release, is PR #27
+  still the integration target or superseded? If superseded, its CI cycles are not worth
+  chasing.
 - 2026-10-01 Claude, Autofix on PR #27 (both iPad shards failed at head `d9aa3f3`).
   Ten failures, three distinct causes; only the first is mine and only it is fixed here.
   **(1) Fixed — unsigned-host keychain, test-only.**
@@ -1718,6 +1936,61 @@ at the start of every turn; append to it rather than rewriting it.
   and invoice composer bundle editing), but its tree is identical to PR #28 head 63ec8a4, which
   passed all three native jobs (run 37391841664). Eric runs the script on the Mac after merging.
 
+- 2026-10-10 Claude, Autofix event on PR #27 (conflicts with `main` at head `e518d95`).
+  Resolved locally and verified, then DELIBERATELY NOT PUSHED. Codex's coordination checkpoint of
+  2026-10-06, which Eric authorized, said not to continue Autofix on PR #27 unless Eric confirms it
+  is still an integration target. Autofix has no knowledge of that question, and a push here starts
+  a fresh ~2.5 h native cycle (two iPad shards) over 168 changed files on a PR that is still a
+  DRAFT. The conflict itself needed no product decision; whether to spend the cycle does, and that
+  is Eric's.
+  Main moved only two commits (`6e27407..22a78b4`, PR #100) touching three files.
+  **`project.pbxproj` auto-merged** to main's `2026101101` at all six sites with no conflict,
+  because this branch had not touched the build number since the previous merge. Verified
+  explicitly rather than assumed: branch held `2026100501`, main holds `2026101101`, and all six
+  merged sites read `2026101101`. That is the correct direction — build numbers are never reused.
+  **`generated/release-2026101101.sh`** arrived as a clean add.
+  **`AGENTS.md`** was the single conflict. Append-only, so both sides are kept verbatim in the
+  order they already stood — this branch's 2026-10-05 and 2026-10-06 entries, then main's
+  2026-10-11 build-bump entry — and only the three marker lines were removed (1677 -> 1674 lines).
+  All three entries confirmed present by grep; zero markers remain.
+  Verified on the merged tree: `git diff --check` clean; 20/20 workflow-shard and
+  native-execution contract tests pass; all 75 declared CI selectors still resolve to a `func` in
+  the UI test source. No Swift file was touched by this merge, so no parse check was needed.
+  WORTH NOTING FOR ROOT, and it is independent corroboration rather than my own reasoning: main's
+  own entry records that `6e27407` CI failed two iPad UI tests, one of them the invoice-composer
+  bundle-editing journey. That is the `submitKeyboard: true` sibling of the test my `e518d95`
+  settle fix was written for, failing on main without my merge in it — so the post-typing sampling
+  defect is not confined to this branch. If PR #27 is abandoned, `settledValue(of:equals:)` is the
+  piece worth carrying to whichever branch survives.
+
+- 2026-12-17 Claude, Autofix on PR #27 "iPad 2 of 2" at head `8393b07` (the merge this session
+  resolved on 2026-10-10 and held; it has since been pushed, so that decision was made elsewhere).
+  Six of seven checks pass. The single failure is
+  `testInvoiceComposerBrowsesCategoriesEditsRepeatedBundleMembersAndSavesOriginal` at
+  `GunnAire_OpsUITests.swift:5554`, `XCTAssertTrue(waitForHittable(save, timeout: 4))`.
+  **This is the same defect PR #101 already diagnosed and fixed, and #101 was never merged.** The
+  mechanism is confirmed identical against that October evidence rather than assumed: the wait
+  begins at t=123.84 s, `Checking existence of Keyboard` runs at t=125.04 s, two retries follow at
+  t=127.15/127.16 s, and the 4 s bound expires about t=127.84 — the same signature as #101's
+  shard-1 failure (123.84/125.04/127.15 here against 112.18/113.09/115.42 there). The 4 s is spent
+  on the wait's own evaluation cost, not on an unready control.
+  Also confirmed: the `settledValue(of:equals:)` work from `e518d95` is on this branch (12 call
+  sites) and is holding — `testBundleComposerSavesAfterHardwareKeyboardSelectAll` passed, and the
+  estimate variant has not failed since.
+  Fix: removed the override so the site uses the helper's 10 s default, exactly as #101 does. CI
+  has now failed this one line in two of the three `exerciseBundleComposer` variants across two
+  different branches and on main's own `6e27407`, which retires the 2026-09-25 reasoning that this
+  site has "no keyboard transition before it". It was the last pinned override in the file; the
+  remaining three are two deliberate 1 s fast probes and an existing 10 s.
+  NOTHING WEAKENED: `XCTAssert` 2891 and `XCTFail` 10 before and after, 193 test methods before and
+  after; the one removed line is the same assertion with its bound changed. No app source touched.
+  Verified: `swiftc -frontend -parse` exit 0; `git diff --check` clean; 20/20 workflow-shard and
+  native-execution contract tests pass. CoreSimulator remains unreachable from this sandbox, so no
+  UI test ran here and CI is the gate.
+  STANDING ITEM, unchanged and now two months old: **PR #101 is still open and unmerged** (head
+  `f2cc531`, untouched since 2026-10-11). It carries this same fix plus the settle family for
+  `main`, where the defect also lives. Until it merges, main keeps failing the composer journeys
+  and every branch cut from main inherits that. PR #27 is also still a DRAFT.
 - 2026-10-15 Codex isolated release integration complete locally: preserved both AGENTS histories and integrated main 22a78b4/build2026101101 into PR99 f4866a3 without a merge commit/publication. Strict metadata JSON bounds, ASCII Content-Length and two concurrent document uploads; real boundary/readback/503/cleanup tests included. Full Backend1454/1454, native iPad units3064/3064, Tools94/94 and fresh iPad/iPhone screenshot tests1/1 each passed; twelve exact-size/non-alpha PNGs visually reviewed and hashed in current manifest. Local Release archive and distribution export succeeded; IPA signature/production APNs/CloudKit/nondebuggable entitlements verified. Strict release preflight45pass/4warn/1fail retains development-signed archive failure, while exported IPA is Apple Distribution signed. Local aggregate8-upload fixture RSS442.8MiB before/180.2MiB after, with rejected work successfully retried; not Render incident proof. No push/merge/deploy/upload, production/device/provider mutation or credential change. Claims released; evidence in parent task directory.
 
 - 2026-10-15 Codex download bounds claim: isolated backend-only successor to frozen release candidate; claim Backend/gunnaire_backend.py, Backend/README.md and new Backend/test_download_capacity.py. Preserve authenticated original-content proof and revocation checks; shared admission cap held through response across general/staff download routes. No changes to frozen release tree, native app, deployment or signing.
@@ -1793,3 +2066,62 @@ at the start of every turn; append to it rather than rewriting it.
 - 2026-11-02 Codex completes local maintenance suppression claim: 18 synthetic maintenance regressions pass; full backend 1494 and tooling 109 pass. Six initial red tests exposed session writes, remote fallback, worker starts and route admission; corrected startup fixture configuration/resource-cleanup failures are retained. Opt-in policy denies unsafe routes before auth/claims and guards provider/token/job boundaries; default behavior remains covered by existing suites. Explicit schema initialization remains permitted, with administrator upsert skipped only in maintenance; subsequent backend DB scopes are read-only. Normal initializer AST differs only by SQL indentation after removing the maintenance guard, retaining prior populated migration/rollback evidence. Native/workflows/resource gates unchanged. No production access, configuration, providers or private backup handling. Claims released for source/privacy review and approved isolated-branch validation; hosted results pending, no deployment approval.
 
 - 2026-12-30 Claude fixes what the Dec 30 simulator screen capture of ce60911a found. Technician Availability swipe buttons no longer claim a destructive role, since they only open a confirmation sheet. Hood fan editors bind by fan ID. Add Work Log and Take Payment get readable labels. New Service Call uses system colors in light mode. The iPhone sidebar "Verify business access" now checks again. Seven sheets keep their minimum width on iPad and Mac only. The mail draft status gets a background. The retire-shift UI test joins the iPad shards. Not built locally (no Swift here); hosted CI is the gate. No merge, deployment or provider change.
+
+- 2027-01-01 Claude, Autofix on PR #27: resolved the merge with `main` (`b8ec942`, fetched
+  from `origin`, not a local copy; no rebase, no force-push, `main` not pushed). Main was
+  132 commits ahead, the branch 8. Nine conflicts, and the resolution rule throughout was
+  that main's mechanisms win where main has one, because main has had 132 commits of CI
+  behind it and this branch has not.
+  **`project.pbxproj`:** six build-number sites, branch `2026101101` vs main `2026123101`.
+  Took main's; build numbers are never reused.
+  **`AGENTS.md`:** append-only, both sides kept verbatim in the order they stood, only the
+  markers removed.
+  **`CatalogSnapshotCanonicalJSON.swift` + its tests (add/add):** took main's. Main carries
+  the `FieldFormJSON.parse` gate this branch deliberately excluded in October for having no
+  native validation — and it now carries it *corrected*: the identical-text shortcut, the
+  numeric-respelling case (the tax-address attachment rewrites `199.95` as
+  `199.94999999999999`, which must not read as a change), and duplicate-key rejection,
+  each pinned by a test. That is strictly the better version of the same intent.
+  **`GmailView.swift` + `GmailAutomaticRefreshPolicyTests.swift`:** took main's. Both sides
+  fix the same defect — an unattended reload must not replace a synthetic fixture mailbox
+  under an open message — and both are correct, but by different shapes. Main folds the
+  fixture terms into `wakes()` and seeds the fixture at entry with an explicit `#if DEBUG`
+  block in `.onAppear`; this branch kept `wakes()` fixture-free and added an
+  `unattendedRefreshIfDue()` wrapper. Verified main's entry seeding is real, not a claim:
+  `GmailView.swift:387-392`. The auto-merge had left BOTH in place, which is a second copy
+  of one rule — the exact duplication both versions were written to prevent — so the
+  wrapper and its five call sites went, and that was this branch's only unique content in
+  the file.
+  **`GunnAire_OpsUITests.swift`:** the one place where the branch still had something main
+  lacks. Main has **zero** `settledValue`. Took main's mechanism in all four hunks — the
+  real `ClearBundleQuantity`/`ClearBundleMemberQuantity` controls (`CatalogBundleMembersView.swift:136,204`)
+  instead of this branch's unproven right-edge-caret-plus-N-deletes guess; main's
+  `waitForHittable(save)` with evidence retention, which also confirms the pinned
+  `timeout: 4` is gone from main entirely; and main's deliberate move of the hardware
+  Command-A/per-key coverage out of the rotation test into the companion largest-text test,
+  so the layout assertion is not dominated by XCTest's hardware-key idle wait — then
+  re-applied the settle to the post-typing reads. The clear-button path at `enterQuantity`
+  now reads `settledValue(of: field, equals: value)`: that is the exact site CI failed on
+  this branch, reading "1" from `BundleQuantity` 0.3 s after one `typeText` carrying three
+  deletes and "2". One repair was needed — taking main's side at the hardware-draft hunk
+  removed the `let hardwareDraft`, leaving two uses undefined; it is redefined from
+  `settledValue` and main's 30 s elapsed-time evidence hook is kept ahead of it.
+  **`native-app-regression.yml`:** took main's selector list after proving nothing is lost —
+  all three branch selectors are in main's list, which adds fourteen more.
+  **`test_native_workflow_shards.py`:** main independently arrived at the same
+  `assertLessEqual(abs(len(first) - len(second)), 1)` tolerance, so only this branch's
+  explanatory comment differed; kept it.
+  Checks on the merged tree: all five touched Swift files pass `swiftc -frontend -parse`
+  against iPhoneSimulator26.5; 20/20 workflow-shard and native-execution contract tests
+  pass; all 88 CI-declared UI selectors resolve to a `func`; `git diff --check` clean; no
+  conflict markers anywhere. NOTHING WEAKENED: `XCTAssert` 2989, `XCTFail` 11 and 200 test
+  methods, each identical to main — `settledValue` replaces a read, never an assertion.
+  NOT RUN HERE: the app build and the native suites. CoreSimulator is unreachable from this
+  sandbox, as on 2026-09-22, so CI on this merge commit is the gate; the sandbox was not
+  bypassed.
+  STANDING ITEM, now unchanged for two and a half months: **PR #101 is still open and
+  unmerged** (head `f2cc531`, untouched since 2026-10-11). This merge puts `settledValue`
+  on the PR #27 branch only. Main still has none of it, and main still carries the
+  vulnerable post-typing reads, so the defect stays live on `main` and on every branch cut
+  from it until #101 or an equivalent lands. PR #27 is also still a DRAFT, and of its 8
+  remaining commits only the settle work is absent from main.
