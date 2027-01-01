@@ -314,8 +314,13 @@ struct GmailServerActionStore {
               record.action.confirmed(by: message) else { throw GmailServerMailError.pending }
         try validate(message, id: record.messageID, thread: record.threadID); return message
     }
-    func recoverActions(operation: WorkspaceProviderOperation) async throws -> Int {
-        for record in try actions() {
+    func recoverActions(operation: WorkspaceProviderOperation, maximum: Int = 128, offset: Int = 0) async throws -> Int {
+        guard (1...128).contains(maximum), offset >= 0 else { throw GmailServerMailError.invalid }
+        let pending = try actions()
+        guard !pending.isEmpty else { return 0 }
+        let start = offset % pending.count
+        for index in 0..<min(maximum, pending.count) {
+            let record = pending[(start + index) % pending.count]
             do {
                 let result = try await request(ActionReply.self, resource: "operations/" + record.id.uuidString.lowercased() + "/recovery", operation: operation)
                 _ = try confirm(result, record: record); try remove(record)
@@ -332,6 +337,38 @@ struct GmailServerActionStore {
         guard result.id == id, result.kind == "send" else { throw GmailServerMailError.invalid }
         try result.message.validate(); return result.message
     }
+    private struct HoodRecipient: Decodable { let recipient: String }
+
+    static func isInternalReviewer(_ reviewer: String, customerEmail: String?) -> Bool {
+        guard (try? GmailAddressList.parse(reviewer)) == [reviewer] else { return false }
+        guard let customerEmail, !customerEmail.trimmingCharacters(in: .whitespaces).isEmpty else { return true }
+        guard let addresses = try? GmailAddressList.parse(customerEmail) else { return false }
+        return !addresses.contains { $0.caseInsensitiveCompare(reviewer) == .orderedSame }
+    }
+
+    func hoodReviewer(operation: WorkspaceProviderOperation) async throws -> String {
+        guard operation.serverMail === self else { throw GmailServerMailError.access }
+        let info = try await request(HoodRecipient.self, resource: "hood-review",
+                                     operation: operation, maximum: 8192)
+        guard try GmailAddressList.parse(info.recipient) == [info.recipient] else {
+            throw GmailServerMailError.invalid
+        }
+        return info.recipient
+    }
+
+    func submitHoodReport(jobID: UUID, uploadID: UUID, sha256: String, recipient: String,
+                          operation: WorkspaceProviderOperation) async throws -> GmailServerOperation {
+        guard operation.serverMail === self, sha256.count == 64, sha256.allSatisfy(\.isHexDigit),
+              try GmailAddressList.parse(recipient) == [recipient] else { throw GmailServerMailError.invalid }
+        let result = try await request(GmailServerOperation.self, resource: "hood-review",
+            operation: operation, body: [
+                "operationID": uploadID.uuidString.lowercased(), "jobID": jobID.uuidString.lowercased(),
+                "sha256": sha256, "recipient": recipient
+            ], maximum: 65536)
+        try result.validate(id: uploadID, kind: "send")
+        return result
+    }
+
     func send(id: UUID, message: GmailServerMessage, operation: WorkspaceProviderOperation) async throws -> GmailServerOperation {
         try message.validate()
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(message))

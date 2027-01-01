@@ -91,6 +91,23 @@ class CustomerProviderTests(unittest.TestCase):
                 self.provider.write(self.payload, "other-request", lambda: None)
             transport.assert_not_called()
 
+    def test_update_posts_only_contact_fields_after_the_claim(self):
+        payload = {"Id": "C1", "SyncToken": "3", "sparse": True, "PrimaryPhone": {"FreeFormNumber": "919-555-0199"}}
+        claim = mock.Mock()
+        def send(request):
+            claim.assert_called_once_with()
+            self.assertEqual((request.get_method(), json.loads(request.data)), ("POST", payload))
+            return {"Customer": {"Id": "C1"}}
+        with mock.patch.object(backend, "qbo_customer_transport", side_effect=send):
+            self.provider.update(payload, claim)
+        with mock.patch.object(backend, "qbo_customer_transport") as transport:
+            for change in ({"Balance": 1}, {"Active": False}, {"sparse": False}, {"Notes": "x"}, {"Id": "../other"}, {"SyncToken": ""}):
+                with self.subTest(change=change), self.assertRaises(customer.AttemptError):
+                    self.provider.update({**payload, **change}, claim)
+            with self.assertRaises(customer.AttemptError):
+                self.provider.update({"Id": "C1", "SyncToken": "3", "sparse": True}, claim)
+            transport.assert_not_called()
+
     def test_customer_census_includes_inactive_and_more_than_one_page(self):
         values = [{"Id": str(index)} for index in range(1001)]
         def send(request):

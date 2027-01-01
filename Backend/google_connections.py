@@ -6,6 +6,12 @@ contact. Uncertain outcomes require explicit reconnect, not blind replay.
 """
 from __future__ import annotations
 
+try:
+    from Backend import maintenance
+except ModuleNotFoundError:
+    import maintenance
+
+
 import base64
 import hashlib
 import hmac
@@ -20,6 +26,10 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from cryptography.fernet import Fernet, InvalidToken
+try:
+    from Backend.storage_keyring import StorageKeyring
+except ModuleNotFoundError:
+    from storage_keyring import StorageKeyring
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -109,6 +119,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@maintenance.operational
 def token_transport(form):
     """Fixed HTTPS destination, bounded response, no redirects or provider-body errors."""
     request = urllib.request.Request(TOKEN_URL, data=urllib.parse.urlencode(form).encode(), method="POST",
@@ -131,6 +142,7 @@ def token_transport(form):
         raise ConnectionError("provider_unconfirmed", "Google did not confirm the connection. Reconnect from the app.", 502) from None
 
 
+@maintenance.operational
 def verified_claims(token, audience):
     # Lazy import keeps disabled integrations optional in API-token development.
     from google.auth.transport.requests import Request
@@ -143,12 +155,16 @@ def verified_claims(token, audience):
 
 class GoogleConnections:
     def __init__(self, database, audit, *, client_id, client_secret, redirect_uri, encryption_key,
-                 allowed_domain, transport=None, claims=None, now=None):
+                 allowed_domain, transport=None, claims=None, now=None, keyring_configuration=""):
         self.database, self.audit = database, audit
         self.client_id, self.client_secret, self.redirect_uri = client_id, client_secret, redirect_uri
         self.encryption_key, self.allowed_domain = encryption_key, allowed_domain
+        self.keyring_configuration = keyring_configuration
         self.transport, self.claims = transport or token_transport, claims or verified_claims
         self.now = now or (lambda: datetime.now(timezone.utc))
+
+    def keyring(self):
+        return StorageKeyring("google", self.encryption_key, self.keyring_configuration)
 
     def configured(self):
         try:
@@ -156,7 +172,7 @@ class GoogleConnections:
             valid = (uri.scheme == "https" and uri.hostname and uri.path == CALLBACK_PATH and
                 not uri.username and not uri.password and not uri.query and not uri.fragment and
                 uri.port in (None, 443) and not any(c.isspace() for c in self.redirect_uri))
-            Fernet(self.encryption_key.encode())
+            self.keyring()
         except (ValueError, AttributeError):
             valid = False
         if not valid or not self.client_id or not self.client_secret or not self.allowed_domain:
@@ -164,13 +180,13 @@ class GoogleConnections:
 
     def seal(self, kind, company, owner, record_id, value):
         self.configured()
-        return Fernet(self.encryption_key.encode()).encrypt(canonical({"v": 1, "kind": kind, "company": company,
-            "owner": owner, "id": record_id, "value": value}).encode()).decode()
+        return self.keyring().encrypt_text(canonical({"v": 1, "kind": kind, "company": company,
+            "owner": owner, "id": record_id, "value": value}))
 
     def open(self, kind, row):
         self.configured()
         try:
-            payload = json.loads(Fernet(self.encryption_key.encode()).decrypt(row["secrets_ciphertext"].encode()))
+            payload = json.loads(self.keyring().decrypt_text(row["secrets_ciphertext"]))
             expected = {"v": 1, "kind": kind, "company": row["company_id"], "owner": row["actor_email"], "id": row["id"]}
             if not isinstance(payload, dict) or set(payload) != set(expected) | {"value"} or any(payload[k] != v for k, v in expected.items()):
                 raise ValueError()
@@ -228,6 +244,7 @@ class GoogleConnections:
             self.authorize(connection, session_id, row["company_id"], owner=row["actor_email"])
             return self.public_attempt(row)
 
+    @maintenance.operational
     def start(self, session_id, payload):
         self.configured()
         if not isinstance(payload, dict) or set(payload) != {"id", "companyID", "features"}:
@@ -304,6 +321,7 @@ class GoogleConnections:
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
             raise ConnectionError("provider_unconfirmed", "Google returned an incomplete offline connection. Reconnect from the app.", 502) from None
 
+    @maintenance.operational
     def callback(self, query):
         self.configured()
         if not isinstance(query, str) or len(query) > 24000:
@@ -387,6 +405,7 @@ class GoogleConnections:
                 (grant["id"] if grant else None) != row["baseline_grant_id"]):
             raise ConnectionError("request_changed", "The original Google connection changed. Reconnect from the app.")
 
+    @maintenance.operational
     def cancel(self, session_id, attempt_id, payload=None):
         attempt_id = identifier(attempt_id)
         if payload is not None:
@@ -422,6 +441,7 @@ class GoogleConnections:
                 self.audit(row["actor_email"], "cancel", "google-connection", row["id"], connection=connection)
         return self.attempt_status(session_id, attempt_id)
 
+    @maintenance.operational
     def disconnect(self, session_id, company, grant_id):
         company, grant_id = identifier(company), identifier(grant_id)
         with self.database() as connection:
@@ -438,6 +458,7 @@ class GoogleConnections:
         # existing native clients. Do not perform that materially broader action.
         return self.status(session_id, company)
 
+    @maintenance.operational
     def access(self, session_id, company, grant_id, required_scopes):
         """Internal service use only. Every caller must also authorize its domain action."""
         self.configured()
