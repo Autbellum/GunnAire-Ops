@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "sourceVersion": "1.0",
-  "sourceBuild": "2026100117",
-  "reviewedAt": "2026-10-01",
+  "sourceBuild": "2026101101",
+  "reviewedAt": "2026-10-15",
   "captureEvidence": {
-    "iPad-13-inch": "GunnAire Ops 1.0 (2026100117 iPad Screenshots).xcresult",
-    "iPhone-6.9-inch": "GunnAire Ops 1.0 (2026100117 iPhone Screenshots).xcresult"
+    "iPad-13-inch": "GunnAire Ops 1.0 (2026101101 iPad Screenshots).xcresult",
+    "iPhone-6.9-inch": "GunnAire Ops 1.0 (2026101101 iPhone Screenshots).xcresult"
   },
   "sets": {
     "iPad-13-inch": {
@@ -14,27 +14,27 @@
       "files": [
         {
           "name": "01-command-center.png",
-          "sha256": "ab0e1273956966bc941685b15df6e287b7e7f570d56cfe1831d759cf78655249"
+          "sha256": "50eeaabace84412565f5ab6ee22b8ecbe93ddfcb72d15aa661f8983007646f3d"
         },
         {
           "name": "02-schedule.png",
-          "sha256": "25457a5aed27fb2d0f65f446d9cfb96dcaf3cffbbac008548c1e9560fae03a46"
+          "sha256": "5424e09cf82fb6a5c528c1232e179e3f8b7175c2ed7541f670501312f0a2589f"
         },
         {
           "name": "03-customer-systems.png",
-          "sha256": "e56913b4b2d9383df526b6a958c9e35bc1135ea901563a035d745f72d558f34d"
+          "sha256": "0195dc64608edfb7021c1fee0c9084c38ab0488dea9631707b6b2c5edc53279f"
         },
         {
           "name": "04-job-billing.png",
-          "sha256": "28919b1833c5ce507ef556928a3186453e44f3a7471c16ee944fe15c821711e0"
+          "sha256": "8a6d33d0717900af8e52f51c742ea97a7c52f3aea82d29d63230f967fd4a190a"
         },
         {
           "name": "05-field-collection.png",
-          "sha256": "d76b058d9c4a1a9e842d4bfcbdbeb7ae52e32c77b9fa8e0089da72df4d8f3058"
+          "sha256": "b599bb2167f43e687840c2994bf18495d44c7845aef3c685686a9ff7af4971d3"
         },
         {
           "name": "06-quickbooks-sales.png",
-          "sha256": "53dd1c82ff503bdff5a90dee092e419df0df7cb941bea96296db3801f98b7efd"
+          "sha256": "13eeab62cf92a540c6fe71cd025beaedbff31f7e836f95f2c756282aefba6c33"
         }
       ]
     },
@@ -44,27 +44,27 @@
       "files": [
         {
           "name": "01-command-center.png",
-          "sha256": "64725bceaddb864300f5aa6c05823821400f46accbf9d892864c3210349da04a"
+          "sha256": "c4e092d7a595ec03ddfd881eb342cd993a875604fcba9084ca6fd86b5bdca21f"
         },
         {
           "name": "02-schedule.png",
-          "sha256": "017a211b8c33da579dded45f9704c720b860a80a8887a5b7cd944ec33405f100"
+          "sha256": "0df3a3a1afd1938e27c814d60f6fd28b2e0b711d3cbd4dfce66dcd3983861a81"
         },
         {
           "name": "03-customer-systems.png",
-          "sha256": "19d1dd4ee4ba9eaa285f2aa028b80abb8f68c31c4d35751f801c241ea416bdad"
+          "sha256": "48db6b86704fe0580b6d55535486b0f0f23ccdf16d21dbf88def27bd31ddd0db"
         },
         {
           "name": "04-job-billing.png",
-          "sha256": "01ad3f6db75be75d606c83c785306d13c4e6156fc70edabde2c2c090a95a434e"
+          "sha256": "be11568ac828680898faec153256ab1f4e5cf3c3c8d40527085c6c73a3c28c97"
         },
         {
           "name": "05-field-collection.png",
-          "sha256": "4f10c801a625edba50bbc9a745b99579587c651ed3d33b441815bf22a41502cd"
+          "sha256": "f98e121e88e82dca65c566a3e774c6c2e2fd272769a4ad24956211d9c00e4481"
         },
         {
           "name": "06-quickbooks-sales.png",
-          "sha256": "a45e9fbafd16cd92107d282bb5d6101bc21512b765b0307329937f8f2136c63e"
+          "sha256": "807fa60600827bc92441adc61a668c513418710aee8f60a95eb1902b2db71ccc"
         }
       ]
     }

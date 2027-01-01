@@ -12,6 +12,7 @@ enum QuickBooksLocalSync {
         vendors: [QuickBooksVendor],
         into modelContext: ModelContext,
         catalogHistory: QuickBooksCatalogHistoryBatch? = nil,
+        uploadsPendingAttachments: Bool = true,
         saveSnapshot: (ModelContext) throws -> Void = { try $0.save() }
     ) throws {
         // The shared-history import owns one synchronous save. Never roll back
@@ -140,7 +141,7 @@ enum QuickBooksLocalSync {
             customer.name = quickBooksCustomer.DisplayName
             customer.email = quickBooksCustomer.PrimaryEmailAddr?.Address
             customer.phone = quickBooksCustomer.PrimaryPhone?.FreeFormNumber
-            customer.address = quickBooksCustomer.BillAddr?.Line1
+            customer.address = quickBooksCustomer.BillAddr?.singleLine
             customersByQBID[quickBooksCustomer.Id] = customer
 
         }
@@ -296,7 +297,7 @@ enum QuickBooksLocalSync {
                 estimate.proposalIsRecommended = QuickBooksEstimateLineage.isRecommendedOption(from: quickBooksEstimate.PrivateNote)
             }
             if estimate.siteAddress?.nilIfEmpty == nil {
-                estimate.siteAddress = quickBooksEstimate.ShipAddr?.Line1
+                estimate.siteAddress = quickBooksEstimate.ShipAddr?.singleLine
             }
             estimatesByQBID[quickBooksEstimate.Id] = estimate
         }
@@ -364,7 +365,7 @@ enum QuickBooksLocalSync {
                 invoice.dueDate = importedDueDate
             }
             if invoice.siteAddress?.nilIfEmpty == nil {
-                invoice.siteAddress = quickBooksInvoice.ShipAddr?.Line1
+                invoice.siteAddress = quickBooksInvoice.ShipAddr?.singleLine
             }
             if QuickBooksBalanceReconciliation.apply(quickBooksInvoice, to: invoice) {
                 refreshedInvoiceQuickBooksIDs.insert(quickBooksInvoice.Id)
@@ -480,6 +481,8 @@ enum QuickBooksLocalSync {
         if !reviewReasons.isEmpty {
             throw QuickBooksBillingImportReview(reasons: reviewReasons.sorted())
         }
+        // An unattended import only reads from QuickBooks.
+        guard uploadsPendingAttachments else { return }
         let syncedEstimates = try modelContext.fetch(FetchDescriptor<Estimate>())
         let syncedInvoices = try modelContext.fetch(FetchDescriptor<Invoice>())
         let syncedServiceCalls = try modelContext.fetch(FetchDescriptor<ServiceCall>())

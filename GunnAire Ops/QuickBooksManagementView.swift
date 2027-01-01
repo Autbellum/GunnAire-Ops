@@ -1368,6 +1368,7 @@ struct QuickBooksManagementView: View {
     @Environment(\.modelContext) private var modelContext
     @ObservedObject private var quickBooksDataAPI = QuickBooksDataAPI.shared
     @ObservedObject private var accountingConfigurationStore = QuickBooksAccountingConfigurationStore.shared
+    @State private var estimateSyncGate = QuickBooksSelectedItemCaptureGate()
     @Query(sort: \ServiceCall.scheduledDate, order: .reverse) private var serviceCalls: [ServiceCall]
     @Query(sort: \Customer.name, order: .forward) private var localCustomers: [Customer]
     @Query(sort: \Vendor.name, order: .forward) private var localVendors: [Vendor]
@@ -1965,6 +1966,7 @@ struct QuickBooksManagementView: View {
                             title: "Last Successful Sync",
                             value: lastSuccessfulSyncAt?.formatted(date: .abbreviated, time: .shortened) ?? "Not yet"
                         )
+                        QuickBooksAutomaticSyncStatusRow()
                         connectionRow(
                             title: "Token Expires",
                             value: quickBooksDataAPI.tokenExpiration?.formatted(date: .abbreviated, time: .shortened) ?? "No active token"
@@ -2131,7 +2133,7 @@ struct QuickBooksManagementView: View {
                                             // shared business login.
                                             .disabled(!isAuthenticated || activeLocalEstimatePublicationID != nil)
 
-                                            BillingPublicationReviewLink(document: .estimate(estimate), context: modelContext)
+                                            BillingPublicationReviewLink(document: .estimate(estimate), context: modelContext, availableItems: localCatalogItems)
 
                                             if let call = localServiceCall(for: estimate) {
                                                 Button("Open Job Billing") {
@@ -2171,7 +2173,7 @@ struct QuickBooksManagementView: View {
                                          ? "Estimate \(estimate.id.uuidString.prefix(8))"
                                          : estimate.lineItemSummary)
                                         .font(.caption)
-                                    BillingPublicationReviewLink(document: .estimate(estimate), context: modelContext)
+                                    BillingPublicationReviewLink(document: .estimate(estimate), context: modelContext, availableItems: localCatalogItems)
                                 }
                             }
                         }
@@ -2227,7 +2229,7 @@ struct QuickBooksManagementView: View {
                                             .foregroundStyle(Color.primaryBlack)
                                             .disabled(!isAuthenticated || activeLocalInvoicePublicationID != nil)
 
-                                            BillingPublicationReviewLink(document: .invoice(invoice), context: modelContext)
+                                            BillingPublicationReviewLink(document: .invoice(invoice), context: modelContext, availableItems: localCatalogItems)
 
                                             if let call = localServiceCall(for: invoice) {
                                                 Button("Open Job Billing") {
@@ -2308,6 +2310,7 @@ struct QuickBooksManagementView: View {
                                         .tint(Color.brandGold)
                                         .foregroundStyle(Color.primaryBlack)
                                         .disabled(
+                                            !isAuthenticated ||
                                             activeCatalogPublicationID != nil ||
                                             activePricebookReviewID != nil
                                         )
@@ -3502,6 +3505,9 @@ struct QuickBooksManagementView: View {
                         onConfirm: confirmCatalogPublication
                     )
                 )
+                .modifier(QuickBooksAutomaticSyncPrecedenceModifier(isWorking: isUsingQuickBooks) {
+                    lastSuccessfulSyncAt = $0
+                })
                 .onAppear {
                     catalogVisit = UUID()
                     catalogVisible = true
@@ -3576,6 +3582,14 @@ struct QuickBooksManagementView: View {
         }
     }
 
+    /// Automatic sync waits while this screen reads from or writes to QuickBooks.
+    private var isUsingQuickBooks: Bool {
+        isLoading || activeEmailEstimateID != nil || activeEmailInvoiceID != nil ||
+            activeLocalEstimatePublicationID != nil || activeLocalInvoicePublicationID != nil ||
+            activePricebookReviewID != nil || activeCatalogPublicationID != nil ||
+            activeCatalogReconciliationID != nil
+    }
+
     private func syncAllQuickBooksData() {
         guard catalogLifecycle.activeID == nil, catalogTask == nil else {
             statusMessage = "Finish the current catalog action before refreshing QuickBooks."
@@ -3629,6 +3643,7 @@ struct QuickBooksManagementView: View {
                 }
             }
             do {
+                await QuickBooksAutomaticSync.shared.yieldToForegroundWork()
                 try await syncRun.perform {
                     let tokenReady = await quickBooksDataAPI.refreshSessionIfPossible()
                     try syncRun.check()
@@ -4253,6 +4268,7 @@ struct QuickBooksManagementView: View {
             return
         }
         // Do not let a simultaneous general import race the reviewed proposal.
+        QuickBooksAutomaticSync.shared.stopCurrentRun()
         let wasRefreshing = isLoading
         syncLifecycle.cancel()
         resourceSyncTask?.cancel()
@@ -5229,9 +5245,25 @@ struct QuickBooksManagementView: View {
         guard billingPublicationLifecycles[key] == nil else { return }
         billingPublicationLifecycles[key] = owner
         do {
+            let selectedItemCapture: QuickBooksSelectedItemCapture?
+            if case .estimate = document {
+                let selected = Set(CatalogLineItemSnapshot.decoded(from: document.snapshotJSON)
+                    .flatMap { [$0.catalogItemID] + $0.soldLeaves.map(\.catalogItemID) })
+                guard !selected.isEmpty, selected.count <= 20 else { throw QuickBooksBillingWorkflowError.changed }
+                guard let ready = try estimateSyncGate.takeOrPrepare(document: document,
+                    context: modelContext, prepare: {
+                        try QuickBooksSelectedItemCapture(document: document,
+                            items: localCatalogItems.filter { selected.contains($0.id) }, context: modelContext)
+                    }) else {
+                    billingPublicationLifecycles.removeValue(forKey: key)
+                    actionMessage = "Selected estimate items are prepared. Tap Sync Saved Estimate again to send this unchanged draft to QuickBooks."
+                    return
+                }
+                selectedItemCapture = ready
+            } else { selectedItemCapture = nil }
             let preparation = try SharedBillingPreparation(document: document, context: modelContext,
                 isCurrent: { billingPublicationLifecycles[key] === owner },
-                validateAccess: { try QuickBooksSyncAccessPolicy.validate(context: modelContext) })
+                requiresAdministrator: true, selectedItemCapture: selectedItemCapture)
             switch document {
             case .invoice: activeLocalInvoicePublicationID = document.id
             case .estimate: activeLocalEstimatePublicationID = document.id
@@ -5273,8 +5305,10 @@ struct QuickBooksManagementView: View {
                         else { estimates.insert(remote, at: 0) }
                     }
                     actionMessage = outcome.message
-                    do { try await workflow.uploadLinkedAttachments() }
-                    catch { actionMessage = outcome.message + " Supporting files remain pending: " + error.localizedDescription }
+                    if !outcome.queued {
+                        do { try await workflow.uploadLinkedAttachments() }
+                        catch { actionMessage = outcome.message + " Supporting files remain pending: " + error.localizedDescription }
+                    }
                 } catch {
                     guard billingPublicationLifecycles[key] === owner else { return }
                     guard let workflow else { actionMessage = error.localizedDescription; return }
@@ -5317,25 +5351,32 @@ struct QuickBooksManagementView: View {
     }
 
     private func sendCreatedEstimateEmail(_ estimate: QuickBooksEstimate, to emailAddress: String?) {
-        do {
-            let matches = localEstimates.filter { $0.quickBooksID == estimate.Id }
-            guard matches.count == 1, let local = matches.first,
-                  local.customer?.quickBooksID == estimate.CustomerRef.value else {
-                throw QuickBooksBillingWorkflowError.customerConflict
-            }
-            let workflow = try QuickBooksCustomerEmailWorkflow(context: modelContext,
-                document: .estimate(local), recipient: emailAddress)
-            try workflow.prepare()
-            liveAPI.sendEstimate(id: estimate.Id, to: workflow.recipient,
-                expectedCustomerID: workflow.quickBooksCustomerID, validateSend: { try workflow.validateSend() }) { result in
-                actionMessage = workflow.finish(result.map { _ in () })
+        Task { @MainActor in
+            do {
+                let matches = localEstimates.filter { $0.quickBooksID == estimate.Id }
+                guard matches.count == 1, let local = matches.first,
+                      local.customer?.quickBooksID == estimate.CustomerRef.value else {
+                    throw QuickBooksBillingWorkflowError.customerConflict
+                }
+                let workflow = try await QuickBooksCustomerEmailWorkflow.authorized(context: modelContext,
+                    document: .estimate(local), recipient: emailAddress)
+                try workflow.prepare()
+                try await workflow.validateAuthorization()
+                liveAPI.sendEstimateAuthorized(id: estimate.Id, to: workflow.recipient,
+                    expectedCustomerID: workflow.quickBooksCustomerID,
+                    validateCurrent: { try workflow.validateSend() },
+                    validateSendAsync: { try await workflow.validateSendAsync() }) { result in
+                    Task { @MainActor in
+                        actionMessage = await workflow.finishAuthorized(result.map { _ in () })
+                        isLoading = false
+                        activeEmailEstimateID = nil
+                    }
+                }
+            } catch {
+                actionMessage = error.localizedDescription
                 isLoading = false
                 activeEmailEstimateID = nil
             }
-        } catch {
-            actionMessage = error.localizedDescription
-            isLoading = false
-            activeEmailEstimateID = nil
         }
     }
 
@@ -5364,25 +5405,32 @@ struct QuickBooksManagementView: View {
     }
 
     private func sendCreatedInvoiceEmail(_ invoice: QuickBooksInvoice, to emailAddress: String?) {
-        do {
-            let matches = localInvoices.filter { $0.quickBooksID == invoice.Id }
-            guard matches.count == 1, let local = matches.first,
-                  local.customer?.quickBooksID == invoice.CustomerRef.value else {
-                throw QuickBooksBillingWorkflowError.customerConflict
-            }
-            let workflow = try QuickBooksCustomerEmailWorkflow(context: modelContext,
-                document: .invoice(local), recipient: emailAddress)
-            try workflow.prepare()
-            liveAPI.sendInvoice(id: invoice.Id, to: workflow.recipient,
-                expectedCustomerID: workflow.quickBooksCustomerID, validateSend: { try workflow.validateSend() }) { result in
-                actionMessage = workflow.finish(result.map { _ in () })
+        Task { @MainActor in
+            do {
+                let matches = localInvoices.filter { $0.quickBooksID == invoice.Id }
+                guard matches.count == 1, let local = matches.first,
+                      local.customer?.quickBooksID == invoice.CustomerRef.value else {
+                    throw QuickBooksBillingWorkflowError.customerConflict
+                }
+                let workflow = try await QuickBooksCustomerEmailWorkflow.authorized(context: modelContext,
+                    document: .invoice(local), recipient: emailAddress)
+                try workflow.prepare()
+                try await workflow.validateAuthorization()
+                liveAPI.sendInvoiceAuthorized(id: invoice.Id, to: workflow.recipient,
+                    expectedCustomerID: workflow.quickBooksCustomerID,
+                    validateCurrent: { try workflow.validateSend() },
+                    validateSendAsync: { try await workflow.validateSendAsync() }) { result in
+                    Task { @MainActor in
+                        actionMessage = await workflow.finishAuthorized(result.map { _ in () })
+                        isLoading = false
+                        activeEmailInvoiceID = nil
+                    }
+                }
+            } catch {
+                actionMessage = error.localizedDescription
                 isLoading = false
                 activeEmailInvoiceID = nil
             }
-        } catch {
-            actionMessage = error.localizedDescription
-            isLoading = false
-            activeEmailInvoiceID = nil
         }
     }
 
@@ -5576,11 +5624,16 @@ struct QuickBooksManagementView: View {
 
         var completedFailures = failures
         let successfulResources = syncRun.successfulResourceIDs
+        let receivedCustomers = QuickBooksSnapshotImportPolicy.records(customers, resource: "customers",
+            successfulResourceIDs: successfulResources)
+        var customerSelection: QuickBooksCustomerAgreement.Selection?
         do {
             let catalogHistory = try await syncRun.prepareLocalImport()
             try syncRun.commit {
+                let selection = try QuickBooksAutomaticSync.shared.customerSelection(receivedCustomers, context: context)
+                customerSelection = selection
                 try QuickBooksLocalSync.importSnapshot(
-                    customers: QuickBooksSnapshotImportPolicy.records(customers, resource: "customers", successfulResourceIDs: successfulResources),
+                    customers: selection.importable,
                     items: QuickBooksSnapshotImportPolicy.records(items, resource: "catalog", successfulResourceIDs: successfulResources),
                     estimates: QuickBooksSnapshotImportPolicy.records(estimates, resource: "estimates", successfulResourceIDs: successfulResources),
                     invoices: QuickBooksSnapshotImportPolicy.records(invoices, resource: "invoices", successfulResourceIDs: successfulResources),
@@ -5596,6 +5649,10 @@ struct QuickBooksManagementView: View {
         } catch {
             try syncRun.check()
             completedFailures.append("Local app sync: \(error.localizedDescription)")
+        }
+        if let customerSelection {
+            completedFailures += try await QuickBooksAutomaticSync.shared.finishRequestedImport(
+                receivedCustomers, selection: customerSelection, run: syncRun, context: context)
         }
 
         // Bulk Invoice/Payment pages cannot replace a scoped saved observation.

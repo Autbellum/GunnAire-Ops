@@ -5,6 +5,12 @@ by an application payload. Current catalog evidence authorizes field prices.
 """
 from __future__ import annotations
 
+try:
+    from Backend import maintenance
+except ModuleNotFoundError:
+    import maintenance
+
+
 import json
 import re
 import urllib.error
@@ -24,6 +30,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@maintenance.operational
 def transport(request):
     try:
         parsed = urllib.parse.urlsplit(request.full_url)
@@ -50,18 +57,22 @@ def transport(request):
             if not isinstance(value, dict):
                 raise ValueError()
             return value
-    except (urllib.error.URLError, TimeoutError, ValueError, UnicodeDecodeError):
+    except (urllib.error.URLError, TimeoutError, ValueError, UnicodeDecodeError) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
         raise failure("provider_unavailable", "QuickBooks could not confirm the billing request. Review the original attempt before retrying.", 502) from None
 
 
 class BillingQBOProvider:
-    def __init__(self, context, authorize, bearer_loader, send=None):
+    def __init__(self, context, authorize, bearer_loader, send=None, *, maximum_documents=None):
         reference(context["realm_id"])
         if context["environment"] not in ("sandbox", "production"):
             raise failure("provider_changed", "Select the original QuickBooks environment.")
         self.context, self.authorize, self.bearer_loader = dict(context), authorize, bearer_loader
         self.send, self.bearer = send or transport, None
+        self.maximum_documents = maximum_documents
 
+    @maintenance.operational
     def request(self, resource, query=None, document=None, before_send=None):
         read_allowed = re.fullmatch(r"(?:query|preferences|(?:invoice|estimate|customer|item|companyinfo)/[A-Za-z0-9._:-]+)", resource)
         if (document is None and not read_allowed) or (document is not None and (resource not in ("invoice", "estimate") or before_send is None)):
@@ -104,6 +115,8 @@ class BillingQBOProvider:
                 raise failure("documents_incomplete", "The complete accounting document list could not be verified.")
             return total
         total, values, seen = count(), [], set()
+        if self.maximum_documents is not None and total > self.maximum_documents:
+            raise failure("background_census_limit", "Review this estimate in the app; the QuickBooks document census exceeds the background safety limit.")
         # Smaller pages keep ordinary 750-line documents below the response cap;
         # exceptionally large pages stop safely rather than truncating a census.
         for start in range(1, total + 1, 25):
@@ -168,6 +181,7 @@ class BillingQBOProvider:
                 evidence[identifier] = {key: item[key] for key in ("Id", "Active", "Type", "UnitPrice", "Taxable") if key in item}
         return evidence
 
+    @maintenance.operational
     def write(self, kind, document, request_id, before_send):
         if kind not in ("Invoice", "Estimate") or not isinstance(document, dict) or not callable(before_send):
             raise failure("invalid_resource", "Unsupported billing publication.", 400)

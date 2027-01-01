@@ -118,6 +118,32 @@ struct GunnAireIPadKeyCommandBridge: UIViewRepresentable {
 
 // MARK: - ContentView with NavigationSplitView Sidebar
 
+@MainActor
+enum GoogleForegroundSessionRecovery {
+    static func restoreThenWake(
+        restore: () async -> Void,
+        wake: () -> Void
+    ) async {
+        await restore()
+        wake()
+    }
+
+    static func finishIdentityValidation(
+        _ result: Result<GoogleUserProfile, Error>,
+        onVerified: (GoogleUserProfile) -> Void,
+        onFailure: (Error) -> Void,
+        wake: () -> Void
+    ) {
+        switch result {
+        case .success(let profile):
+            onVerified(profile)
+            wake()
+        case .failure(let error):
+            onFailure(error)
+        }
+    }
+}
+
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.gunnaireReduceMotion) private var reduceMotion
@@ -276,6 +302,15 @@ struct ContentView: View {
         GunnAireAppIntentRouter.consumePendingRoute()
     }
 
+    private func checkBusinessRoleAgain() {
+        guard !isCheckingBusinessRole else { return }
+        isCheckingBusinessRole = true
+        Task {
+            defer { isCheckingBusinessRole = false }
+            await CompanyWorkspaceAccessController.shared.refresh()
+        }
+    }
+
     private var prefersPersistentSidebar: Bool {
         #if targetEnvironment(macCatalyst)
         true
@@ -298,12 +333,7 @@ struct ContentView: View {
                     Text("Your business permissions could not be confirmed. Your saved work is unchanged. Check again, or ask your administrator to review your access.")
                 } actions: {
                     Button(isCheckingBusinessRole ? "Checking…" : "Check Again") {
-                        guard !isCheckingBusinessRole else { return }
-                        isCheckingBusinessRole = true
-                        Task {
-                            defer { isCheckingBusinessRole = false }
-                            await CompanyWorkspaceAccessController.shared.refresh()
-                        }
+                        checkBusinessRoleAgain()
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(isCheckingBusinessRole)
@@ -448,9 +478,21 @@ struct ContentView: View {
                             .accessibilityIdentifier("SidebarAccountIdentity")
                     }
                     if visible.isEmpty {
-                        Label("Verify business access", systemImage: "person.badge.key")
-                            .font(.footnote)
-                            .foregroundColor(.orange)
+                        Button {
+                            checkBusinessRoleAgain()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(isCheckingBusinessRole ? "Checking business access…" : "Verify business access",
+                                      systemImage: "person.badge.key")
+                                    .foregroundColor(.orange)
+                                Text("Your business permissions could not be confirmed. Tap to check again, or ask your administrator to review your access.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.footnote)
+                        .disabled(isCheckingBusinessRole)
+                        .accessibilityIdentifier("SidebarVerifyBusinessAccess")
                     }
                 }
             }
@@ -538,8 +580,8 @@ struct ContentView: View {
                 catch { return }
                 AutomaticOutboundSync.shared.recoverPending(context: modelContext, force: true)
                 AutomaticPaymentSync.shared.recoverPending(context: modelContext, force: true)
-                AutomaticOutboundSync.shared.recoverCalendar(context: modelContext, auth: GoogleAuthManager.shared)
-                AutomaticGoogleDriveArchive.shared.recover(context: modelContext)
+                await restoreGoogleSessionAndRecoverOutboundWork()
+                recoverPendingBillingPDFs()
             }
         }
         .task {
@@ -555,6 +597,7 @@ struct ContentView: View {
             AutomaticPaymentSync.shared.recoverPending(context: modelContext, force: true)
             AutomaticOutboundSync.shared.recoverCalendar(context: modelContext, auth: GoogleAuthManager.shared)
             AutomaticGoogleDriveArchive.shared.recover(context: modelContext)
+            recoverPendingBillingPDFs()
             await runStartupDataMaintenance()
             retryPendingSharedCompanyDocumentUploadsIfNeeded()
             retryPendingCustomerCommunicationUploadsIfNeeded()
@@ -635,8 +678,10 @@ struct ContentView: View {
                 AutomaticOutboundSync.shared.recoverPending(context: modelContext)
                 AutomaticPaymentSync.shared.recoverPending(context: modelContext)
             }
-            AutomaticOutboundSync.shared.recoverCalendar(context: modelContext, auth: GoogleAuthManager.shared)
-            AutomaticGoogleDriveArchive.shared.recover(context: modelContext)
+            Task { @MainActor in
+                await restoreGoogleSessionAndRecoverOutboundWork()
+            }
+            recoverPendingBillingPDFs()
             retryPendingSharedCompanyDocumentUploadsIfNeeded()
             retryPendingCustomerCommunicationUploadsIfNeeded()
             applyPendingAppRouteIfNeeded()
@@ -659,12 +704,15 @@ struct ContentView: View {
             guard authenticated else { return }
             AutomaticOutboundSync.shared.recoverCalendar(context: modelContext, auth: GoogleAuthManager.shared)
             AutomaticGoogleDriveArchive.shared.recover(context: modelContext)
+            recoverPendingBillingPDFs()
         }
         .onReceive(NotificationCenter.default.publisher(for: .gunnaireConnectivityRestored)) { _ in
             AutomaticOutboundSync.shared.recoverPending(context: modelContext, force: true)
             AutomaticPaymentSync.shared.recoverPending(context: modelContext, force: true)
-            AutomaticOutboundSync.shared.recoverCalendar(context: modelContext, auth: GoogleAuthManager.shared)
-            AutomaticGoogleDriveArchive.shared.recover(context: modelContext)
+            Task { @MainActor in
+                await restoreGoogleSessionAndRecoverOutboundWork()
+            }
+            recoverPendingBillingPDFs()
         }
         .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
             Task {
@@ -721,6 +769,31 @@ struct ContentView: View {
     @MainActor
     private func refreshOperationalContinuityState() async {
         await refreshCloudKitContinuityReadiness()
+    }
+
+    @MainActor
+    private func recoverPendingBillingPDFs() {
+        let access = CompanyWorkspaceAccessController.shared
+        guard access.verifiedRole == .admin,
+              let binding = access.verifiedBinding,
+              let stamp = access.operationStamp,
+              access.authorizedContainer === modelContext.container else { return }
+        let container = modelContext.container
+        let check: BillingPDFLocalQueue.Check = {
+            try await MainActor.run {
+                let current = CompanyWorkspaceAccessController.shared
+                guard current.verifiedRole == .admin,
+                      current.verifiedBinding == binding,
+                      current.operationStamp == stamp,
+                      current.authorizedContainer === container else {
+                    throw BillingPDFGenerationError.changed
+                }
+            }
+        }
+        Task {
+            _ = await BillingPDFLocalQueue.shared.recoverPending(
+                companyID: binding.companyID, container: container, check: check)
+        }
     }
 
     @ViewBuilder
@@ -2821,6 +2894,15 @@ GunnAire
                     if selectedWorkspace == .work {
                     GroupBox("Field Forms") {
                         VStack(alignment: .leading, spacing: 10) {
+                            if canUpdateCurrentJob && call.status != .cancelled {
+                                NavigationLink {
+                                    HoodTestEditor(jobID: call.id, actorEmail: currentActivityActor)
+                                } label: {
+                                    Label("Hood Performance Test", systemImage: "fanblades")
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("OpenHoodPerformanceTest")
+                            }
                             if fieldFormCloseoutReadiness.totalCount > 0 {
                                 Label(
                                     fieldFormCloseoutReadiness.statusLabel,
@@ -2929,6 +3011,8 @@ GunnAire
                                             Label("Add Work Log", systemImage: "plus.circle")
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .tint(Color.brandGold)
+                                        .foregroundStyle(Color.primaryBlack)
                                         .accessibilityIdentifier("AddWorkPerformedLog")
 
                                         Button {
@@ -2951,6 +3035,8 @@ GunnAire
                                                 .frame(maxWidth: .infinity)
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .tint(Color.brandGold)
+                                        .foregroundStyle(Color.primaryBlack)
                                         .accessibilityIdentifier("AddWorkPerformedLog")
 
                                         Button {
@@ -3699,6 +3785,7 @@ GunnAire
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.green)
+                            .foregroundStyle(.white)
 
                             if let reminderEmailURL {
                                 Button {
@@ -4219,7 +4306,7 @@ enum ServiceCallCalendarOutbox {
         let previous = PreviousState(confirmedAt: call.googleEventConfirmedAt,
                                      pendingAt: call.googleCalendarPendingAt)
         call.googleEventConfirmedAt = nil
-        call.googleCalendarPendingAt = Date()
+        call.googleCalendarPendingAt = GoogleCalendarScheduleSync.pendingDateAfterLocalEdit(call)
         return previous
     }
 
@@ -4358,6 +4445,11 @@ struct AddServiceCallView: View {
     
     @State private var callType: ServiceCallType = .service
     @State private var jobSaveMessage: String?
+    @State private var savedCall: ServiceCall?
+    @State private var showingSaveAcknowledgement = false
+    @State private var calendarSaveMessage = ""
+    @State private var confirmationPreference: String?
+    @State private var confirmationStatus: String?
     @State private var dispatchUrgency: ServiceRequestUrgency = .normal
     @State private var eventTitle = ""
     @State private var customer: Customer?
@@ -4441,6 +4533,68 @@ struct AddServiceCallView: View {
             return true
         case .meeting, .reminder, .siteVisit, .other:
             return false
+        }
+    }
+
+    private var confirmationKey: String? {
+        guard !GunnAireCloudKit.usesTestDatabase,
+              let scope = try? GmailDraftScope.capture(auth: googleAuth, context: modelContext) else { return nil }
+        return "NewBookingConfirmation.v1." + scope.storageKey
+    }
+
+    private var confirmationPreview: BookingConfirmation? {
+        guard !creatingNewCustomer, !showsCustomerResults else { return nil }
+        return BookingConfirmation(customer: customer, type: callType, scheduled: scheduledTime,
+                                   arrivalStart: usesArrivalWindow ? arrivalWindowStart : nil,
+                                   arrivalEnd: usesArrivalWindow ? arrivalWindowEnd : nil)
+    }
+
+    private var selectedConfirmation: BookingConfirmation? {
+        guard let key = confirmationKey, confirmationPreference == key else { return nil }
+        return confirmationPreview
+    }
+
+    @ViewBuilder private var confirmationOptions: some View {
+        if customer != nil, requiresCustomer || callType == .siteVisit {
+            Section("Appointment confirmation") {
+                if let key = confirmationKey, let preview = confirmationPreview {
+                    Toggle("Automatically email on Add", isOn: Binding(
+                        get: { confirmationPreference == key },
+                        set: { enabled in
+                            confirmationPreference = enabled ? key : nil
+                            UserDefaults.standard.set(enabled, forKey: key)
+                        }))
+                        .accessibilityIdentifier("NewBookingEmailConfirmation")
+                    Text("This choice applies to future eligible bookings for your account on this device.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if confirmationPreference == key {
+                        LabeledContent("To", value: preview.recipient)
+                        Text(preview.message).font(.subheadline)
+                        Text("Sends once after Google Calendar confirms the appointment. If sync fails, review the job before sending manually.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Email requires a connected business Gmail account, a selected customer with a valid email and transactional email enabled, and a future appointment.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var confirmationProgress: some View {
+        if savedCall != nil, let confirmationStatus {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("Appointment saved", systemImage: "calendar.badge.checkmark").font(.headline)
+                    Text(calendarSaveMessage).font(.subheadline)
+                    Text(confirmationStatus).accessibilityIdentifier("NewBookingConfirmationStatus")
+                    Button("View Schedule") { finishSavedCall() }.buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .frame(maxHeight: 300)
+            .background(.regularMaterial)
         }
     }
 
@@ -4675,6 +4829,7 @@ struct AddServiceCallView: View {
                         .disabled(!canSaveNewCustomer)
                     }
                 }
+                confirmationOptions
                 CustomerOperationalAlertInlineSummary(
                     alerts: selectedOperationalAlerts,
                     accessibilityIdentifier: "NewServiceCallOperationalAlerts"
@@ -4882,20 +5037,18 @@ struct AddServiceCallView: View {
                 }
                 Toggle("Open Documentation After Save", isOn: $openDocumentationAfterSave)
             }
-            .disabled(!canManageDispatch)
-            .scrollContentBackground(.hidden)
-            .background(Color.primaryBlack)
+            .disabled(!canManageDispatch || savedCall != nil)
+            .safeAreaInset(edge: .top) { confirmationProgress }
             .navigationTitle("New Service Call")
-            .foregroundColor(Color.brandGold) // Title and labels in gold using Color
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(savedCall == nil ? "Cancel" : "Close") { dismiss() }
                         .tint(Color.brandGold)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
+                    Button(selectedConfirmation == nil ? "Add" : "Add & Email") {
                         addCall()
-                    }.disabled(!canSaveCall)
+                    }.disabled(!canSaveCall || savedCall != nil)
                     .tint(Color.brandGold)
                 }
             }
@@ -4904,6 +5057,11 @@ struct AddServiceCallView: View {
         .alert("Job not saved", isPresented: Binding(get: { jobSaveMessage != nil }, set: { if !$0 { jobSaveMessage = nil } })) {
             Button("Keep Editing", role: .cancel) { jobSaveMessage = nil }
         } message: { Text(jobSaveMessage ?? "Keep this form open and try Save again.") }
+        .alert("Appointment saved", isPresented: $showingSaveAcknowledgement) {
+            Button("View Schedule") { finishSavedCall() }
+        } message: {
+            Text(calendarSaveMessage)
+        }
         .sheet(isPresented: $showingEquipmentNameplateCapture) {
             EquipmentNameplateCaptureSheet { draft in
                 applyEquipmentNameplateDraft(draft)
@@ -4917,6 +5075,9 @@ struct AddServiceCallView: View {
             AppAccess.ensureTechnicianRecords(for: users, technicians: technicians, modelContext: modelContext)
             duration = TimeInterval(defaultJobDurationMinutes * 60)
             loadAccessibleCalendarsIfNeeded()
+        }
+        .onChange(of: confirmationKey, initial: true) { _, key in
+            confirmationPreference = key.flatMap { UserDefaults.standard.bool(forKey: $0) ? $0 : nil }
         }
         .onChange(of: canManageDispatch) { _, isAllowed in
             if !isAllowed { dismiss() }
@@ -4945,6 +5106,8 @@ struct AddServiceCallView: View {
     }
     
     private func addCall() {
+        guard savedCall == nil else { return }
+        let confirmation = selectedConfirmation
         guard AppAccess.canPerformScheduleMutation(
             .createServiceCall,
             email: AppIdentity.currentEmail,
@@ -5022,13 +5185,14 @@ struct AddServiceCallView: View {
             jobSaveMessage = (error as? JobBillingDispatchError)?.localizedDescription ?? JobBillingDispatchError.save.localizedDescription
             return
         }
-        publishToGoogleCalendar(call)
-        dismiss()
-        if openDocumentationAfterSave {
-            DispatchQueue.main.async {
-                onCreated?(call)
-            }
+        savedCall = call
+        calendarSaveMessage = "Saved on this device. Google Calendar publication is pending until the event and its 30-minute reminder are verified. View Schedule for the current status and Sync Google if it needs attention."
+        if confirmation != nil {
+            confirmationStatus = "Waiting for Calendar before emailing the customer."
+        } else {
+            showingSaveAcknowledgement = true
         }
+        publishToGoogleCalendar(call, confirmation: confirmation)
     }
 
     private func applyEquipmentNameplateDraft(_ draft: EquipmentNameplateDraft) {
@@ -5113,15 +5277,52 @@ struct AddServiceCallView: View {
         return placeholder
     }
 
-    private func publishToGoogleCalendar(_ call: ServiceCall) {
+    private func publishToGoogleCalendar(_ call: ServiceCall, confirmation: BookingConfirmation?) {
         let signedInEmail = AppIdentity.currentEmail
+        let jobID = call.id
+        let container = modelContext.container
+        let auth = googleAuth
+        // Capture the original business and Google session before Calendar can
+        // suspend. Closing the sheet must not cancel a requested confirmation.
+        let operation = confirmation == nil ? nil : (try? auth.captureProviderOperation())
         GoogleCalendarScheduleSync.exportImmediately(
             call: call,
             auth: googleAuth,
             modelContext: modelContext,
             signedInEmail: signedInEmail,
             isAdminUser: isAdminUser
-        )
+        ) { result in
+            if let confirmation {
+                if case .success = result, let operation {
+                    confirmationStatus = "Checking the saved appointment and sending the confirmation…"
+                    Task { @MainActor in
+                        let status = await confirmation.send(jobID: jobID, container: container,
+                                                             auth: auth, provider: operation)
+                        if savedCall != nil { confirmationStatus = status }
+                    }
+                } else {
+                    confirmationStatus = "Confirmation not sent. Check Calendar and Gmail, then send from the saved job."
+                }
+            }
+            guard savedCall != nil else { return }
+            switch result {
+            case .success(let message):
+                calendarSaveMessage = message
+            case .failure(let error):
+                calendarSaveMessage = "Saved on this device, but Google Calendar has not confirmed this appointment. \(error.localizedDescription) View Schedule for the current status and use Sync Google to retry."
+            }
+        }
+    }
+
+    private func finishSavedCall() {
+        guard let call = savedCall else { return }
+        savedCall = nil
+        dismiss()
+        if openDocumentationAfterSave {
+            DispatchQueue.main.async {
+                onCreated?(call)
+            }
+        }
     }
 
     private func resetNewCustomerFields() {
@@ -6128,16 +6329,31 @@ extension ContentView {
         }
         GoogleAuthManager.shared.validateSignedInDomain { result in
             DispatchQueue.main.async {
-                switch result {
-                case .success(let profile):
-                    isGoogleAuthenticated = true
-                    renewGoogleApplicationSessionIfNeeded(profile: profile)
-                case .failure(let error):
-                    isGoogleAuthenticated = false
-                    presentAuthAlert(title: "Google Account Needs Attention", message: error.localizedDescription)
-                }
+                GoogleForegroundSessionRecovery.finishIdentityValidation(
+                    result,
+                    onVerified: { profile in
+                        isGoogleAuthenticated = true
+                        renewGoogleApplicationSessionIfNeeded(profile: profile)
+                    },
+                    onFailure: { error in
+                        isGoogleAuthenticated = false
+                        presentAuthAlert(title: "Google Account Needs Attention", message: error.localizedDescription)
+                    },
+                    wake: { recoverOutboundGoogleWork() }
+                )
             }
         }
+    }
+
+    private func restoreGoogleSessionAndRecoverOutboundWork() async {
+        await GoogleForegroundSessionRecovery.restoreThenWake(
+            restore: { await GoogleAuthManager.shared.restoreStoredSession() },
+            wake: {
+                isGoogleAuthenticated = GoogleAuthManager.shared.isAuthenticated
+                refreshGoogleAccountIdentityIfNeeded()
+                recoverOutboundGoogleWork()
+            }
+        )
     }
 
     private func recoverOutboundGoogleWork() {
@@ -6179,6 +6395,7 @@ extension ContentView {
                     currentUsers: users,
                     technicians: technicians
                 )
+                recoverOutboundGoogleWork()
             } catch {
                 // Preserve offline access to already-synchronized local work,
                 // but keep shared-server actions visibly unavailable until the
@@ -6305,8 +6522,10 @@ extension ContentView {
             }
 
             do {
+                let selection = try QuickBooksAutomaticSync.shared.customerSelection(customers, context: modelContext)
+                QuickBooksAutomaticSync.shared.requestSync()
                 try QuickBooksLocalSync.importSnapshot(
-                    customers: customers,
+                    customers: selection.importable,
                     items: items,
                     estimates: estimates,
                     invoices: invoices,

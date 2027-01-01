@@ -273,7 +273,7 @@ nonisolated struct BackendCustomerCommunicationRecord: Codable, Identifiable, Se
     let createdAt: String?
 }
 
-struct BackendServiceRequestRecord: Codable, Identifiable {
+nonisolated struct BackendServiceRequestRecord: Codable, Identifiable, Sendable {
     let id: String
     let customerName: String
     let phone: String?
@@ -285,6 +285,22 @@ struct BackendServiceRequestRecord: Codable, Identifiable {
     let source: String?
     let preferredDate: String?
     let createdAt: String
+    let customerAccountID: String?
+}
+
+/// Non-authoritative metadata about a customer's self-service account signup.
+/// A pending account is never treated as a real business Customer until a
+/// staff member links it to one from `CustomerAccountSignupsView`.
+struct BackendCustomerAccountRecord: Codable, Identifiable {
+    let id: String
+    let email: String
+    let name: String
+    let phone: String?
+    let linkStatus: String
+    let linkedCustomerID: String?
+    let linkedCustomerQuickBooksID: String?
+    let createdAt: String
+    let linkedAt: String?
 }
 
 struct BackendAuditEventRecord: Codable, Identifiable {
@@ -587,6 +603,19 @@ enum GunnAireBackendService {
         let links: [BackendCustomerPortalLinkRecord]
     }
 
+    private struct CustomerAccountsResponse: Codable {
+        let customerAccounts: [BackendCustomerAccountRecord]
+    }
+
+    private struct CustomerAccountLinkResponse: Codable {
+        let customerAccount: BackendCustomerAccountRecord
+    }
+
+    private struct CustomerAccountLinkPayload: Codable {
+        let customerID: String
+        let quickBooksID: String?
+    }
+
     /// Everything the server needs about one communication, read from the
     /// model on whichever context owns it (see `communicationPayload(for:)`)
     /// so the upload itself never touches a model object.
@@ -620,6 +649,7 @@ enum GunnAireBackendService {
     }
 
     nonisolated private struct DocumentUploadPayload: Codable, Sendable {
+        let operationID: String
         let filename: String
         let contentType: String
         let kind: String
@@ -790,6 +820,29 @@ enum GunnAireBackendService {
                                 environment: request.environment, customerID: request.localCustomerID)
             return result
         } catch { throw customerPublicationError(error) }
+    }
+
+    static func updateCustomer(_ request: QuickBooksCustomerUpdateRequest) async throws -> QuickBooksCustomerUpdateResponse {
+        let data: Data
+        do {
+            data = try await send(path: "/api/customer-publications/update", method: "POST", body: JSONEncoder().encode(request))
+        } catch let error as CancellationError {
+            throw error
+        } catch GunnAireBackendError.server(let status, _) {
+            switch status {
+            case 409: throw QuickBooksCustomerUpdateError.changed
+            // An earlier server answers this route with 400 or 404.
+            case 400, 404: throw QuickBooksCustomerUpdateError.rejected
+            case 401, 403: throw QuickBooksCustomerUpdateError.accessRequired
+            default: throw QuickBooksCustomerUpdateError.unavailable
+            }
+        } catch {
+            throw QuickBooksCustomerUpdateError.unavailable
+        }
+        guard let response = try? JSONDecoder().decode(QuickBooksCustomerUpdateResponse.self, from: data) else {
+            throw QuickBooksCustomerUpdateError.unconfirmed
+        }
+        return response
     }
 
     static func customerPublications(companyID: UUID, customerID: UUID) async throws -> [CustomerPublicationRecord] {
@@ -1742,6 +1795,25 @@ enum GunnAireBackendService {
         _ = try await send(path: "/api/service-requests/\(encodedID)/claim", method: "POST")
     }
 
+    static func fetchCustomerAccounts() async throws -> [BackendCustomerAccountRecord] {
+        let data = try await send(path: "/api/customer-accounts", method: "GET")
+        return try JSONDecoder().decode(CustomerAccountsResponse.self, from: data).customerAccounts
+    }
+
+    static func fetchCustomerAccount(id: String) async throws -> BackendCustomerAccountRecord {
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let data = try await send(path: "/api/customer-accounts/\(encodedID)", method: "GET")
+        return try JSONDecoder().decode(CustomerAccountLinkResponse.self, from: data).customerAccount
+    }
+
+    static func linkCustomerAccount(id: String, customerID: UUID, quickBooksID: String?) async throws -> BackendCustomerAccountRecord {
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let payload = CustomerAccountLinkPayload(customerID: customerID.uuidString, quickBooksID: quickBooksID)
+        let data = try JSONEncoder().encode(payload)
+        let responseData = try await send(path: "/api/customer-accounts/\(encodedID)/link", method: "POST", body: data)
+        return try JSONDecoder().decode(CustomerAccountLinkResponse.self, from: responseData).customerAccount
+    }
+
     static func createCustomerPortalLink(
         customer: Customer,
         serviceCall: ServiceCall,
@@ -1807,38 +1879,9 @@ enum GunnAireBackendService {
         return try JSONDecoder().decode(BackendCustomerPortalLinkRecord.self, from: responseData)
     }
 
-    @MainActor
-    static func importServiceRequests(
-        into modelContext: ModelContext,
-        currentRequests: [ServiceRequest]
-    ) async throws -> Int {
+    static func importServiceRequests(into container: ModelContainer) async throws -> Int {
         let remoteRequests = try await fetchServiceRequests()
-        let knownIDs = Set(currentRequests.compactMap(\.backendRequestID))
-        let formatter = ISO8601DateFormatter()
-        var imported = 0
-        for remote in remoteRequests where !knownIDs.contains(remote.id) {
-            let type = ServiceCallType(rawValue: remote.requestedServiceType) ?? .service
-            let urgency = ServiceRequestUrgency(rawValue: remote.urgency) ?? .normal
-            let source = remote.source.flatMap(ServiceRequestSource.init(rawValue:)) ?? .website
-            let request = ServiceRequest(
-                backendRequestID: remote.id,
-                customerName: remote.customerName,
-                phone: remote.phone,
-                email: remote.email,
-                address: remote.address,
-                requestedServiceType: type,
-                urgency: urgency,
-                summary: remote.summary,
-                preferredDate: remote.preferredDate.flatMap(formatter.date(from:)),
-                source: source,
-                createdByEmail: "online-booking",
-                createdAt: formatter.date(from: remote.createdAt) ?? Date()
-            )
-            modelContext.insert(request)
-            imported += 1
-        }
-        if imported > 0 { try? modelContext.save() }
-        return imported
+        return try await ServiceRequestImportStore(container: container).persist(remoteRequests)
     }
 
     @discardableResult
@@ -1986,6 +2029,7 @@ enum GunnAireBackendService {
 
     @discardableResult
     static func uploadDocument(
+        operationID: UUID,
         data: Data,
         filename: String,
         contentType: String,
@@ -2000,10 +2044,23 @@ enum GunnAireBackendService {
         originatingOperation: WorkspaceProviderOperation? = nil
     ) async throws -> BackendDocumentUploadResponse {
         let operation = try retainingUploadOperation(originatingOperation)
+        let recoveryRequest = SharedCompanyDocumentUploadRequest(operationID: operationID, data: data,
+            filename: filename, contentType: contentType, kind: kind, serviceCallID: serviceCallID,
+            invoiceID: invoiceID, estimateID: estimateID, maintenanceContractID: maintenanceContractID,
+            customerEquipmentID: customerEquipmentID, customerName: customerName)
+        // A versioned GET must confirm support before any POST. An old server's
+        // 404 or an uncertain lookup never authorizes another write.
+        let recoveryData = try await send(path: "/api/document-uploads/" + operationID.uuidString.lowercased(), method: "GET")
+        try operation.check()
+        let recovered = try await Task.detached(priority: .utility) {
+            try verifiedDocumentUploadRecovery(recoveryData, request: recoveryRequest, equipmentName: equipmentName)
+        }.value
+        try operation.check()
+        if let recovered { return recovered }
         let responseData = try await operation.prepareAndPerformExternalMutation(prepare: {
             try await Task.detached(priority: .utility) {
-                let trimmedEquipmentName = equipmentName?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let payload = DocumentUploadPayload(
+                    operationID: operationID.uuidString.lowercased(),
                     filename: filename,
                     contentType: contentType,
                     kind: kind,
@@ -2012,7 +2069,7 @@ enum GunnAireBackendService {
                     estimateID: estimateID?.uuidString,
                     maintenanceContractID: maintenanceContractID?.uuidString,
                     customerEquipmentID: customerEquipmentID?.uuidString,
-                    equipmentName: trimmedEquipmentName?.isEmpty == false ? trimmedEquipmentName : nil,
+                    equipmentName: normalizedUploadEquipmentName(equipmentName),
                     customerName: customerName,
                     dataBase64: data.base64EncodedString()
                 )
@@ -2056,6 +2113,7 @@ enum GunnAireBackendService {
     /// that owns the model (see `sharedCompanyDocumentUploadRequest(for:)`),
     /// so the network call never touches a model object.
     nonisolated struct SharedCompanyDocumentUploadRequest: Sendable {
+        let operationID: UUID
         let data: Data
         let filename: String
         let contentType: String
@@ -2072,6 +2130,7 @@ enum GunnAireBackendService {
     /// that owns `attachment`.
     nonisolated static func sharedCompanyDocumentUploadRequest(for attachment: ServiceDocumentAttachment) throws -> SharedCompanyDocumentUploadRequest {
         SharedCompanyDocumentUploadRequest(
+            operationID: try attachment.retainedCompanyUploadOperationID(),
             data: try Data(contentsOf: attachment.localFileURL),
             filename: attachment.displayName,
             contentType: attachment.contentType,
@@ -2095,6 +2154,7 @@ enum GunnAireBackendService {
                                                  originatingOperation: WorkspaceProviderOperation? = nil) async throws -> BackendDocumentUploadResponse {
         let operation = try retainingUploadOperation(originatingOperation)
         return try await uploadDocument(
+            operationID: request.operationID,
             data: request.data,
             filename: request.filename,
             contentType: request.contentType,
@@ -2107,6 +2167,68 @@ enum GunnAireBackendService {
             customerName: request.customerName,
             originatingOperation: operation
         )
+    }
+
+    nonisolated struct DocumentUploadRecovery: Decodable, Sendable {
+        let schema: String
+        let operationID: String
+        let document: Document?
+        nonisolated struct Document: Decodable, Sendable {
+            let id, filename, contentType, kind, fileSHA256: String
+            let fileSizeBytes: Int
+            let createdAt: String?
+            let serviceCallID, invoiceID, estimateID, maintenanceContractID, customerEquipmentID: String?
+            let customerName, equipmentName: String?
+        }
+    }
+
+    /// Mirrors Python safe_filename, including Python str.strip's Unicode set.
+    nonisolated static func canonicalDocumentFilename(_ raw: String) -> String {
+        func whitespace(_ value: UInt32) -> Bool {
+            (9...13).contains(value) || (28...32).contains(value) || [0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000].contains(value) || (0x2000...0x200a).contains(value)
+        }
+        var values = Array(raw.unicodeScalars)
+        while let first = values.first, whitespace(first.value) { values.removeFirst() }
+        while let last = values.last, whitespace(last.value) { values.removeLast() }
+        let cleaned = String(String.UnicodeScalarView(values.map { scalar in
+            let value = scalar.value
+            return (65...90).contains(value) || (97...122).contains(value) || (48...57).contains(value) || [46, 95, 32, 45].contains(value) ? scalar : UnicodeScalar(95)!
+        }))
+        return cleaned.isEmpty ? "upload.bin" : cleaned
+    }
+    nonisolated static func normalizedUploadEquipmentName(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed?.isEmpty == false ? trimmed : nil
+    }
+
+    nonisolated static func verifiedDocumentUploadRecovery(_ raw: Data,
+        request: SharedCompanyDocumentUploadRequest, equipmentName: String? = nil) throws -> BackendDocumentUploadResponse? {
+        guard raw.count <= 16 * 1024 else { throw CompanyDocumentContentError.invalid }
+        guard let envelope = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              envelope.keys.contains("document") else { throw CompanyDocumentContentError.invalid }
+        let recovery = try JSONDecoder().decode(DocumentUploadRecovery.self, from: raw)
+        guard recovery.schema == "document-upload-recovery-v1",
+              recovery.operationID == request.operationID.uuidString.lowercased() else { throw CompanyDocumentContentError.invalid }
+        guard let document = recovery.document else { return nil }
+        func sameID(_ actual: String?, _ expected: UUID?) -> Bool {
+            if expected == nil { return actual == nil }
+            return actual.flatMap(UUID.init(uuidString:)) == expected
+        }
+        guard UUID(uuidString: document.id) != nil,
+              document.filename == canonicalDocumentFilename(request.filename), document.contentType == request.contentType,
+              document.kind == canonicalDocumentFilename(request.kind.isEmpty ? "document" : request.kind).lowercased(), document.customerName == request.customerName,
+              sameID(document.serviceCallID, request.serviceCallID), sameID(document.invoiceID, request.invoiceID),
+              sameID(document.estimateID, request.estimateID), sameID(document.maintenanceContractID, request.maintenanceContractID),
+              sameID(document.customerEquipmentID, request.customerEquipmentID),
+              document.fileSizeBytes == request.data.count,
+              document.fileSHA256 == QBODocumentFileInfo.hash(request.data),
+              equipmentName == nil || document.equipmentName == normalizedUploadEquipmentName(equipmentName)
+        else { throw CompanyDocumentContentError.changed }
+        // Retry snapshots lack a decorative equipment label; stable equipment
+        // identity and all available metadata/content must still match. No record
+        // is rewritten when recovering the original committed result.
+        return BackendDocumentUploadResponse(id: document.id, filename: document.filename,
+            storedPath: nil, createdAt: document.createdAt)
     }
 
     /// Validate a background caller's original authority before capturing any replacement login.
@@ -2162,6 +2284,48 @@ enum GunnAireBackendService {
                 throw GunnAireBackendError.server(statusCode: code, message: "Mail request was not confirmed.")
             }
             if error is GmailServerHTTPError { throw GmailServerMailError.invalid }
+            throw error
+        }
+    }
+
+    static func billingPDFArchiveRequest(path: String, method: String, body: Data?) async throws -> Data {
+        let base = "/api/google/drive/billing-pdf-intents"
+        let posts: Set<String> = Set(["reserve", "content", "file", "confirm", "deliver"].map { base + "/" + $0 })
+        let artifact = base + "/artifact"
+        guard let endpoint = URLComponents(string: path), endpoint.scheme == nil,
+              endpoint.host == nil, endpoint.fragment == nil,
+              (method == "GET" && [base, base + "/identity", artifact].contains(endpoint.path) &&
+                body == nil && endpoint.query != nil) ||
+                (method == "POST" && (posts.contains(endpoint.path) || endpoint.path == artifact) &&
+                 endpoint.query == nil && body != nil),
+              (body?.count ?? 0) <= (endpoint.path == artifact ? 35_000_000 : 8_192),
+              let identity = CompanyWorkspaceSession.current else {
+            throw GunnAireBackendError.missingBusinessIdentity
+        }
+        var request = try makeRequest(path: path, method: method, body: body)
+        let bearer = request.value(forHTTPHeaderField: "Authorization") ?? ""
+        guard bearer.hasPrefix("Bearer "),
+              CompanyWorkspaceSession.digest(String(bearer.dropFirst(7))) == identity.tokenFingerprint,
+              request.value(forHTTPHeaderField: "X-GunnAire-Google-ID-Token") == nil else {
+            throw GunnAireBackendError.missingBusinessIdentity
+        }
+        request.timeoutInterval = 100
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let controller = CompanyWorkspaceAccessController.shared
+        let generation = controller.generation
+        do {
+            let (data, _) = try await GmailServerHTTPTransfer.data(for: request,
+                maximum: endpoint.path == artifact && method == "GET" ? 25 * 1024 * 1024 : 32_768)
+            guard CompanyWorkspaceSession.current == identity, controller.generation == generation,
+                  controller.authorizedContainer != nil else { throw GunnAireBackendError.missingBusinessIdentity }
+            return data
+        } catch {
+            guard CompanyWorkspaceSession.current == identity, controller.generation == generation,
+                  controller.authorizedContainer != nil else { throw GunnAireBackendError.missingBusinessIdentity }
+            if case GmailServerHTTPError.status(let code) = error {
+                throw GunnAireBackendError.server(statusCode: code,
+                    message: "Billing PDF archive request was not confirmed.")
+            }
             throw error
         }
     }

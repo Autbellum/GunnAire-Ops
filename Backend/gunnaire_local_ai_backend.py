@@ -18,7 +18,6 @@ import threading
 import time
 from datetime import datetime, timezone
 from http import HTTPStatus
-from http.server import ThreadingHTTPServer
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
@@ -208,52 +207,18 @@ def authorization_check(handler: Any, principal: Mapping[str, Any]) -> Callable[
     return allowed
 
 
-class BoundedBusinessServer(ThreadingHTTPServer):
-    """Bound connection handlers and socket I/O independently of model jobs."""
-    daemon_threads = True
-    request_queue_size = 32
-
-    def __init__(self, address: Any, handler: Any, *, max_active_requests: int = 64,
-                 socket_timeout: float = 10.0) -> None:
-        if type(max_active_requests) is not int or not 1 <= max_active_requests <= 64:
-            raise ValueError("Invalid request capacity")
-        if not math.isfinite(socket_timeout) or not 0 < socket_timeout <= 15:
-            raise ValueError("Invalid socket timeout")
-        self._request_slots = threading.BoundedSemaphore(max_active_requests)
-        self._socket_timeout = socket_timeout
-        super().__init__(address, handler)
-
-    def get_request(self) -> Any:
-        connection, address = super().get_request()
-        connection.settimeout(self._socket_timeout)
-        return connection, address
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._request_slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._request_slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._request_slots.release()
-
+# Preserve the public import used by existing callers and regression fixtures.
+BoundedBusinessServer = backend.BoundedBusinessServer
 
 class GunnAireLocalAIBackendHandler(backend.GunnAireBackendHandler):
     server_version = f"{backend.GunnAireBackendHandler.server_version} LocalAI/1.0"
 
-    def do_GET(self) -> None:
+    def _do_GET(self) -> None:
         if urlparse(self.path).path in WORKER_PATHS:
             self.write_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND, require_auth=False)
             return
         if urlparse(self.path).path != STATUS_PATH:
-            super().do_GET()
+            super()._do_GET()
             return
         if self.principal() is None:
             self.write_json({"error": "Unauthorized"}, status=HTTPStatus.UNAUTHORIZED, require_auth=False)
@@ -267,13 +232,13 @@ class GunnAireLocalAIBackendHandler(backend.GunnAireBackendHandler):
             payload = unavailable_status(error.code)
         self.write_json(payload)
 
-    def do_POST(self) -> None:
+    def _do_POST(self) -> None:
         worker_method = WORKER_PATHS.get(urlparse(self.path).path)
         if worker_method is not None:
             self._worker_post(worker_method)
             return
         if urlparse(self.path).path != ASSIST_PATH:
-            super().do_POST()
+            super()._do_POST()
             return
         principal = self.principal()
         if principal is None:
@@ -401,13 +366,7 @@ class GunnAireLocalAIBackendHandler(backend.GunnAireBackendHandler):
 
 
 def main() -> None:
-    if backend.AUTH_MODE == "api-token" and not backend.API_TOKEN:
-        raise SystemExit("Set GUNNAIRE_BACKEND_API_TOKEN before starting api-token mode.")
-    backend.configure_live_logging()
-    backend.initialize_database()
-    backend.STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
-    backend.start_push_delivery_worker()
-    backend.start_backup_worker()
+    backend.initialize_runtime(start_estimates=False)
     server = BoundedBusinessServer((backend.HOST, backend.PORT), GunnAireLocalAIBackendHandler)
     print(f"GunnAire backend with local-first AI listening on http://{backend.HOST}:{backend.PORT}")
     print(f"Service version: {backend.SERVICE_VERSION}")

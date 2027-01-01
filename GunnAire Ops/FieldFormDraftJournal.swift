@@ -244,12 +244,19 @@ struct FieldFormDraftRecord: Codable, Equatable, Identifiable {
     }
 
     static var device: Self {
+        device(folder: "FieldFormDrafts-v1", account: "FieldFormDraftEncryption-v1")
+    }
+
+    static var hoodTests: Self {
+        device(folder: "HoodTestDrafts-v1", account: "HoodTestDraftEncryption-v1")
+    }
+
+    private static func device(folder: String, account: String) -> Self {
         guard let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return .init(read: { _ in throw FieldFormDraftError.storage },
                          write: { _, _ in throw FieldFormDraftError.storage }, list: { _, _ in throw FieldFormDraftError.storage })
         }
-        return encrypted(directory: root.appendingPathComponent("FieldFormDrafts-v1")) { create in
-            let account = "FieldFormDraftEncryption-v1"
+        return encrypted(directory: root.appendingPathComponent(folder)) { create in
             if let key = try KeychainStore.loadCodable(Data.self, account: account) {
                 guard key.count == 32 else { throw FieldFormDraftError.storage }; return key
             }

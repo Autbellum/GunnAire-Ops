@@ -212,6 +212,7 @@ final class QuickBooksDataAPI: ObservableObject {
     private let catalogFixtureCompanyID: UUID?
     private var sharedBillingOperation: WorkspaceProviderOperation?
     private(set) var sharedBillingConnectionRevision: String?
+    private(set) var sharedBillingEstimateQueueVersion: Int?
     private struct WorkflowScope: Sendable {
         let owner: ObjectIdentifier
         let operation: WorkspaceProviderOperation
@@ -246,11 +247,13 @@ final class QuickBooksDataAPI: ObservableObject {
         self.init(sharedCompanyID: connection.identity.companyID, realmID: connection.realmID,
             environment: connection.environment, connectionRevision: connection.connectionRevision,
             operation: operation, billingPublisher: billingPublisher,
+            estimateQueueVersion: connection.estimateQueueVersion,
             catalogPublisher: catalogPublisher, customerPublisher: customerPublisher)
     }
 
     init(sharedCompanyID: UUID, realmID: String, environment: String, connectionRevision: String,
          operation: WorkspaceProviderOperation, billingPublisher: BillingPublicationClient,
+         estimateQueueVersion: Int? = nil,
          catalogPublisher: @escaping CatalogPublicationBoundary.Transport = { _ in throw CatalogPublicationError.accessRequired },
          customerPublisher: @escaping CustomerPublicationBoundary.Transport = { _ in throw CustomerPublicationError.accessRequired },
          catalogRecovery: @escaping (UUID) async throws -> CatalogPublicationResponse = { _ in throw CatalogPublicationError.needsReview },
@@ -268,6 +271,7 @@ final class QuickBooksDataAPI: ObservableObject {
         storedRealmID = realmID
         storedEnvironment = environment
         sharedBillingConnectionRevision = connectionRevision
+        sharedBillingEstimateQueueVersion = estimateQueueVersion
         sharedBillingOperation = operation
     }
 
@@ -279,6 +283,7 @@ final class QuickBooksDataAPI: ObservableObject {
          catalogPublisher: CatalogPublicationBoundary.Transport? = nil,
          customerPublisher: CustomerPublicationBoundary.Transport? = nil,
          billingPublisher: BillingPublicationClient? = nil,
+         estimateQueueVersion: Int? = nil,
          catalogRecovery: @escaping (UUID) async throws -> CatalogPublicationResponse = { _ in throw CatalogPublicationError.unavailable },
          revokeConnection: @escaping () async -> Bool = { false },
          emailJournal: QuickBooksDocumentEmailJournal? = nil,
@@ -296,6 +301,7 @@ final class QuickBooksDataAPI: ObservableObject {
         catalogPublicationTransport = catalogPublisher
         customerPublicationTransport = customerPublisher
         billingPublicationClient = billingPublisher
+        sharedBillingEstimateQueueVersion = estimateQueueVersion
         catalogRecoveryTransport = catalogRecovery
         catalogFixtureCompanyID = catalogCompanyID
         tokens = testTokens
@@ -1059,7 +1065,14 @@ final class QuickBooksDataAPI: ObservableObject {
                 Task { @MainActor in
                     if let error = access.failure { completion(.failure(error)); return }
                     if let error {
-                        completion(.failure(error is CancellationError ? error : QBError.network))
+                        // Preserve a local authorization denial raised by the
+                        // async transport fence. It was not a network attempt.
+                        if error is CancellationError || error is GmailComposeError ||
+                            error is QuickBooksBillingWorkflowError {
+                            completion(.failure(error))
+                        } else {
+                            completion(.failure(QBError.network))
+                        }
                         return
                     }
                     if let httpError = self.resolveHTTPError(data: data, response: response) {
@@ -1491,6 +1504,19 @@ final class QuickBooksDataAPI: ObservableObject {
             }
     }
 
+    func sendEstimateAuthorized(id: String, to emailAddress: String?, expectedCustomerID: String?,
+        validateCurrent: @escaping () throws -> Void, validateSendAsync: @escaping () async throws -> Void,
+        completion: @escaping (Result<QuickBooksEstimate, Error>) -> Void) {
+        sendDocumentEmail(kind: "estimate", id: id, to: emailAddress, expectedCustomerID: expectedCustomerID,
+            validateSend: validateCurrent, asyncValidateSend: validateSendAsync,
+            decode: QuickBooksEstimateResponse.self,
+            observe: { .init(id: $0.Estimate.Id, recipient: $0.Estimate.BillEmail?.Address,
+                emailStatus: $0.Estimate.EmailStatus, delivery: $0.Estimate.DeliveryInfo,
+                customerID: $0.Estimate.CustomerRef.value) }) {
+            completion($0.map(\.Estimate))
+        }
+    }
+
     func fetchInvoices(completion: @escaping (Result<[QuickBooksInvoice], Error>) -> Void) {
         performPaginatedQuery(
             baseSQL: "SELECT * FROM Invoice",
@@ -1591,10 +1617,24 @@ final class QuickBooksDataAPI: ObservableObject {
             }
     }
 
+    func sendInvoiceAuthorized(id: String, to emailAddress: String?, expectedCustomerID: String?,
+        validateCurrent: @escaping () throws -> Void, validateSendAsync: @escaping () async throws -> Void,
+        completion: @escaping (Result<QuickBooksInvoice, Error>) -> Void) {
+        sendDocumentEmail(kind: "invoice", id: id, to: emailAddress, expectedCustomerID: expectedCustomerID,
+            validateSend: validateCurrent, asyncValidateSend: validateSendAsync,
+            decode: QuickBooksInvoiceResponse.self,
+            observe: { .init(id: $0.Invoice.Id, recipient: $0.Invoice.BillEmail?.Address,
+                emailStatus: $0.Invoice.EmailStatus, delivery: $0.Invoice.DeliveryInfo,
+                customerID: $0.Invoice.CustomerRef.value) }) {
+            completion($0.map(\.Invoice))
+        }
+    }
+
     /// A retry first reads the original document. It never issues a second POST
     /// while a retained attempt has an uncertain outcome, even after relaunch.
     private func sendDocumentEmail<T: Decodable>(kind: String, id: String, to emailAddress: String?, expectedCustomerID: String?,
-        validateSend: @escaping () throws -> Void, decode: T.Type, observe: @escaping (T) -> QuickBooksDocumentEmailObservation,
+        validateSend: @escaping () throws -> Void, asyncValidateSend: (() async throws -> Void)? = nil,
+        decode: T.Type, observe: @escaping (T) -> QuickBooksDocumentEmailObservation,
         completion: @escaping (Result<T, Error>) -> Void) {
         guard sharedBillingOperation == nil else {
             completion(.failure(BillingPublicationError.savedDocumentRequired)); return
@@ -1608,8 +1648,12 @@ final class QuickBooksDataAPI: ObservableObject {
         let operation: WorkspaceProviderOperation
         do {
             try validateSend()
-            operation = WorkspaceProviderOperation(parent: try captureProviderOperation()) {
-                (try? validateSend()) != nil
+            let parent = try captureProviderOperation()
+            if let asyncValidateSend {
+                operation = WorkspaceProviderOperation(parent: parent, beforeTransport: asyncValidateSend,
+                    transportFence: validateSend, isCurrent: { (try? validateSend()) != nil })
+            } else {
+                operation = WorkspaceProviderOperation(parent: parent) { (try? validateSend()) != nil }
             }
         }
         catch { completion(.failure(error)); return }
@@ -1625,6 +1669,7 @@ final class QuickBooksDataAPI: ObservableObject {
             var accepted = false
             let result: Result<T, Error>
             do {
+                try await asyncValidateSend?()
                 try operation.check()
                 let previous = try await journal.acquire(key)
                 acquired = true
@@ -2886,7 +2931,7 @@ struct QuickBooksCompanyEmailAddress: Codable {
 }
 
 enum QuickBooksDateOnly {
-    static func string(from date: Date, calendar: Calendar = .current) -> String {
+    nonisolated static func string(from date: Date, calendar: Calendar = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar
@@ -2895,7 +2940,7 @@ enum QuickBooksDateOnly {
         return formatter.string(from: date)
     }
 
-    static func date(from value: String, calendar: Calendar = .current) -> Date? {
+    nonisolated static func date(from value: String, calendar: Calendar = .current) -> Date? {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar
@@ -2947,6 +2992,10 @@ struct QuickBooksAddress: Codable {
     var CountrySubDivisionCode: String? = nil
     var PostalCode: String? = nil
     var Country: String? = nil
+    var Line2: String? = nil
+    var Line3: String? = nil
+    var Line4: String? = nil
+    var Line5: String? = nil
 }
 
 nonisolated struct QuickBooksLineItem: Codable, Sendable {
@@ -3181,9 +3230,19 @@ struct QuickBooksCustomer: Codable, Identifiable {
     let PrimaryEmailAddr: QuickBooksEmailAddress?
     let BillAddr: QuickBooksAddress?
     var Active: Bool? = nil
+    var MetaData: QuickBooksRecordTimes? = nil
 
     var id: String { Id }
     var reference: QuickBooksReference { QuickBooksReference(value: Id, name: DisplayName) }
+}
+
+struct QuickBooksRecordTimes: Codable {
+    let LastUpdatedTime: String?
+
+    var lastUpdated: Date? {
+        guard let LastUpdatedTime, let time = try? QuickBooksHistoryTimestamp(LastUpdatedTime) else { return nil }
+        return Date(timeIntervalSince1970: Double(time.seconds) + Double(time.microseconds) / 1_000_000)
+    }
 }
 
 struct QuickBooksCustomerCreate: Codable {
@@ -3193,7 +3252,7 @@ struct QuickBooksCustomerCreate: Codable {
     let BillAddr: QuickBooksAddress?
 }
 
-struct QuickBooksCustomerCreateDraft: Equatable {
+nonisolated struct QuickBooksCustomerCreateDraft: Codable, Equatable, Sendable {
     let localCustomerID: UUID
     let displayName: String
     let phone: String?
@@ -3224,7 +3283,7 @@ enum QuickBooksCustomerCreateOperationError: LocalizedError, Equatable {
 /// response or an existing compatible customer can be recovered without a
 /// duplicate. Contact conflicts and ambiguity always require human review.
 enum QuickBooksCustomerCreateOperation {
-    static func draft(for customer: Customer) -> QuickBooksCustomerCreateDraft {
+    nonisolated static func draft(for customer: Customer) -> QuickBooksCustomerCreateDraft {
         QuickBooksCustomerCreateDraft(
             localCustomerID: customer.id,
             displayName: customer.name,
@@ -3289,7 +3348,8 @@ enum QuickBooksCustomerCreateOperation {
     ) -> Bool {
         conflicts(normalizedEmail(draft.email), normalizedEmail(remote.PrimaryEmailAddr?.Address)) ||
         conflicts(normalizedPhone(draft.phone), normalizedPhone(remote.PrimaryPhone?.FreeFormNumber)) ||
-        conflicts(normalizedText(draft.billingAddress), normalizedText(remote.BillAddr?.Line1))
+        (!normalizedText(draft.billingAddress).isEmpty && !normalizedText(remote.BillAddr?.singleLine).isEmpty &&
+            remote.BillAddr?.agrees(with: draft.billingAddress) != true)
     }
 
     private static func hasMatchingContactEvidence(
@@ -3298,7 +3358,7 @@ enum QuickBooksCustomerCreateOperation {
     ) -> Bool {
         matches(normalizedEmail(draft.email), normalizedEmail(remote.PrimaryEmailAddr?.Address)) ||
         matches(normalizedPhone(draft.phone), normalizedPhone(remote.PrimaryPhone?.FreeFormNumber)) ||
-        matches(normalizedText(draft.billingAddress), normalizedText(remote.BillAddr?.Line1))
+        remote.BillAddr?.agrees(with: draft.billingAddress) == true
     }
 
     private static func conflicts(_ local: String, _ remote: String) -> Bool {
@@ -3328,7 +3388,7 @@ enum QuickBooksCustomerCreateOperation {
             .lowercased()
     }
 
-    private static func trimmed(_ value: String?) -> String? {
+    nonisolated private static func trimmed(_ value: String?) -> String? {
         let result = value?.trimmingCharacters(in: .whitespacesAndNewlines)
         return result?.isEmpty == false ? result : nil
     }
@@ -3439,7 +3499,7 @@ enum QuickBooksCatalogSnapshotApplication {
     }
 }
 
-struct QuickBooksItemCreate: Codable, Equatable {
+nonisolated struct QuickBooksItemCreate: Codable, Equatable, Sendable {
     let Name: String
     let ItemType: String
     let Description: String?
@@ -3472,12 +3532,13 @@ enum QuickBooksCatalogCreateOperation {
         "ga-item-\(localItemID.uuidString.lowercased())"
     }
 
-    static func payload(
+    nonisolated static func payload(
         for item: Item,
         incomeAccountRef: QuickBooksReference,
         expenseAccountRef: QuickBooksReference?
     ) -> QuickBooksItemCreate {
-        let setup = item.itemType == .inventory ? item.inventorySetup : nil
+        let setup = item.itemType == .inventory
+            ? QuickBooksCatalogJSON.decode(QuickBooksInventorySetup.self, item.quickBooksInventorySetupJSON) : nil
         return QuickBooksItemCreate(
             Name: item.name,
             ItemType: item.itemType.rawValue,

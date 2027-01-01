@@ -1472,6 +1472,30 @@ final class GunnAire_OpsUITests: XCTestCase {
     }
 
     @MainActor
+    func testStaffICloudAccountChangeRequiresRelaunchInsteadOfRetrying() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting", "-uiTestAuthenticatedAdmin",
+                               "-uiTestWorkspaceProofMismatch", "-uiTestStaffCloudKitSetup", "-uiTestStaffAsParticipant",
+                               "-uiTestStaffAccountChanged"]
+        app.launchEnvironment["GUNNAIRE_STAFF_SETUP_FIXTURE"] = UUID().uuidString
+        app.launch()
+
+        let open = app.buttons["OpenStaffCloudKitSetup"]
+        XCTAssertTrue(open.waitForExistence(timeout: 8))
+        open.tap()
+        XCTAssertTrue(app.navigationBars["Staff iCloud"].waitForExistence(timeout: 5))
+        let restart = app.staticTexts["StaffCloudKitRestartRequired"]
+        XCTAssertTrue(restart.waitForExistence(timeout: 8))
+        XCTAssertTrue(restart.label.contains("Close and reopen"))
+        XCTAssertTrue(restart.label.contains("saved work is retained"))
+        XCTAssertFalse(app.buttons["Check Again"].exists)
+        XCTAssertFalse(app.buttons["StaffCloudKitRequestAccess"].exists)
+        XCTAssertFalse(app.buttons["StaffCloudKitRecoverOriginal"].exists)
+        XCTAssertFalse(app.buttons["StaffCloudKitAcceptInvitation"].exists)
+        XCTAssertTrue(app.navigationBars["Staff iCloud"].buttons["Close"].exists)
+    }
+
+    @MainActor
     func testStaffCloudKitRequestRecoversAfterRelaunchWithoutOpeningAnotherWorkspace() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting", "-uiTestAuthenticatedAdmin",
@@ -1850,6 +1874,31 @@ final class GunnAire_OpsUITests: XCTestCase {
         afterInspection.name = "Fleet ready without account email"
         afterInspection.lifetime = .keepAlways
         add(afterInspection)
+    }
+
+    @MainActor
+    func testExpenseJobPickerKeepsPendingCustomerVisibleAndBlocksSubmission() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting",
+            "-appStoreScreenshotFixtures", "-uiTestSeedCollectibleJob", "-uiTestDocumentationJobPending",
+            "-GunnAirePendingAppRoute", "timeClock"]
+        app.launchEnvironment["GUNNAIRE_BACKEND_AUTH_MODE"] = "disabled-for-screenshot"
+        app.launch()
+        let expenses = app.buttons["OpenFieldExpenses"]
+        XCTAssertTrue(expenses.waitForExistence(timeout: 10)); expenses.tap()
+        let addClaim = app.buttons["AddFieldExpense"]
+        XCTAssertTrue(addClaim.waitForExistence(timeout: 10)); addClaim.tap()
+        XCTAssertTrue(app.navigationBars["New Expense Claim"].waitForExistence(timeout: 10))
+        let picker = app.buttons["FieldExpenseJob"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5)); picker.tap()
+        let pendingJob = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Customer syncing")).firstMatch
+        XCTAssertTrue(pendingJob.waitForExistence(timeout: 5)); pendingJob.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["FieldExpenseCustomerSyncStatus"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["SubmitFieldExpense"].isEnabled)
+        XCTAssertEqual(app.state, .runningForeground)
+        let evidence = XCTAttachment(screenshot: app.screenshot())
+        evidence.name = "Pending customer keeps the expense draft open without allowing submission"
+        evidence.lifetime = .keepAlways; add(evidence)
     }
 
     @MainActor
@@ -3361,6 +3410,54 @@ final class GunnAire_OpsUITests: XCTestCase {
     }
 
     @MainActor
+    func testOfflineAppointmentSaveAcknowledgesPendingGooglePublication() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-enableSplashVideo", "NO",
+            "-disableCloudKitForTesting",
+            "-uiTestAuthenticatedAdmin"
+        ]
+        app.launch()
+
+        let schedule = app.staticTexts["Schedule & Jobs"]
+        if !schedule.waitForExistence(timeout: 2) {
+            let sidebarButton = app.buttons["GunnAire Ops"]
+            XCTAssertTrue(sidebarButton.waitForExistence(timeout: 3))
+            sidebarButton.tap()
+        }
+        XCTAssertTrue(schedule.waitForExistence(timeout: 3))
+        schedule.tap()
+        XCTAssertTrue(app.navigationBars["Schedule"].waitForExistence(timeout: 10))
+        let addJob = app.buttons["AddServiceCall"]
+        XCTAssertTrue(addJob.waitForExistence(timeout: 3))
+        addJob.tap()
+        XCTAssertTrue(app.navigationBars["New Service Call"].waitForExistence(timeout: 10))
+
+        let typePicker = app.descendants(matching: .any)["NewServiceCallType"]
+        XCTAssertTrue(typePicker.waitForExistence(timeout: 3))
+        typePicker.tap()
+        let meeting = app.buttons["Meeting"]
+        XCTAssertTrue(meeting.waitForExistence(timeout: 3))
+        meeting.tap()
+        let title = app.textFields["Event Title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 3))
+        title.tap()
+        title.typeText("Calendar acknowledgment fixture")
+        app.buttons["Add"].tap()
+
+        let saved = app.alerts["Appointment saved"]
+        XCTAssertTrue(saved.waitForExistence(timeout: 10), app.debugDescription)
+        let local = saved.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@ OR label CONTAINS %@",
+            "Saved on this device", "Google Calendar has not confirmed"
+        )).firstMatch
+        XCTAssertTrue(local.exists, "A local save must not be presented as a confirmed Google event.")
+        saved.buttons["View Schedule"].tap()
+        XCTAssertTrue(app.navigationBars["Schedule"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testDispatchWeekBoardOpensAsDedicatedWorkspace() throws {
         let app = XCUIApplication()
         app.launchArguments = [
@@ -3843,6 +3940,31 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertFalse(app.buttons["OpenSavedFieldForms-\(screenshotServiceCallID)"].exists)
     }
 
+    /// A job can arrive from CloudKit before its customer does
+    /// (`ServiceCall.customer` is an implicitly unwrapped relationship). The
+    /// schedule must stay usable and the job must open without ending the app.
+    @MainActor
+    func testScheduleOpensAJobWhoseCustomerIsStillSyncing() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting", "-uiTestAuthenticatedAdmin",
+            "-uiTestSeedCollectibleJob", "-uiTestDocumentationJobPending"]
+        app.launch()
+        revealSidebarDestination("Schedule & Jobs", in: app).tap()
+        XCTAssertTrue(app.navigationBars["Schedule"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.state, .runningForeground, "Schedule ended the app while a job's customer was missing")
+        let job = app.buttons["OpenServiceCall-\(screenshotServiceCallID)"]
+        for _ in 0..<8 where !job.exists || !job.isHittable {
+            app.swipeUp()
+            XCTAssertEqual(app.state, .runningForeground, "Scrolling Schedule ended the app while a job's customer was missing")
+        }
+        let evidence = XCTAttachment(screenshot: app.screenshot())
+        evidence.name = "Schedule with a job whose customer is still syncing"
+        evidence.lifetime = .keepAlways; add(evidence)
+        XCTAssertTrue(waitForHittable(job)); job.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["ServiceCallCustomerSyncing"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.state, .runningForeground, "Opening the job ended the app while its customer was missing")
+    }
+
     /// Reported path: Schedule → open the scheduled job → Work → the first
     /// required form, HVAC Safety Check. The editor is pushed onto Schedule's
     /// own stack inside the split view; it must open, keep an answer, and
@@ -3883,31 +4005,6 @@ final class GunnAire_OpsUITests: XCTestCase {
         assertHVACSafetyCheckOpensAndKeepsAnAnswer(app)
         XCTAssertTrue(app.navigationBars["Job Documentation"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.state, .runningForeground)
-    }
-
-    /// A job can arrive from CloudKit before its customer does
-    /// (`ServiceCall.customer` is an implicitly unwrapped relationship). The
-    /// schedule must stay usable and the job must open without ending the app.
-    @MainActor
-    func testScheduleOpensAJobWhoseCustomerIsStillSyncing() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting", "-uiTestAuthenticatedAdmin",
-            "-uiTestSeedCollectibleJob", "-uiTestDocumentationJobPending"]
-        app.launch()
-        revealSidebarDestination("Schedule & Jobs", in: app).tap()
-        XCTAssertTrue(app.navigationBars["Schedule"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.state, .runningForeground, "Schedule ended the app while a job's customer was missing")
-        let job = app.buttons["OpenServiceCall-\(screenshotServiceCallID)"]
-        for _ in 0..<8 where !job.exists || !job.isHittable {
-            app.swipeUp()
-            XCTAssertEqual(app.state, .runningForeground, "Scrolling Schedule ended the app while a job's customer was missing")
-        }
-        let evidence = XCTAttachment(screenshot: app.screenshot())
-        evidence.name = "Schedule with a job whose customer is still syncing"
-        evidence.lifetime = .keepAlways; add(evidence)
-        XCTAssertTrue(waitForHittable(job)); job.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["ServiceCallCustomerSyncing"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.state, .runningForeground, "Opening the job ended the app while its customer was missing")
     }
 
     @MainActor private func assertHVACSafetyCheckOpensAndKeepsAnAnswer(_ app: XCUIApplication) {
@@ -4029,15 +4126,22 @@ final class GunnAire_OpsUITests: XCTestCase {
             serviceDiagnostic.exists,
             "The second required form was not present in the current iPad accessibility viewport."
         )
-        let otherForms = app.staticTexts["Other and completed forms"]
-        for _ in 0..<3 where !otherForms.exists {
-            app.swipeUp()
-        }
-        XCTAssertTrue(otherForms.exists)
+        // Both starter forms for a service job are required and listed above, so
+        // no empty group is offered, and no other job type's form appears.
+        let unexpected = app.staticTexts.matching(NSPredicate(
+            format: "label == %@ OR label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS %@",
+            "Other and completed forms", "Repair Completion", "Replacement Commissioning", "Install Start-Up"
+        ))
         let workEvidence = XCTAttachment(screenshot: app.screenshot())
         workEvidence.name = "Required service forms in the job work stage"
         workEvidence.lifetime = .keepAlways
         add(workEvidence)
+        // Rows load as they scroll into view, so look at each position.
+        for _ in 0..<3 {
+            XCTAssertEqual(unexpected.count, 0)
+            app.swipeUp()
+        }
+        XCTAssertEqual(unexpected.count, 0)
     }
 
     @MainActor
@@ -4151,21 +4255,26 @@ final class GunnAire_OpsUITests: XCTestCase {
         app.typeKey(.escape, modifierFlags: [])
         let confirmation = app.switches["Customer reviewed the scope, total price, and terms"]
         confirmation.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        let initialConfirmationSelected = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value == '1'"),
-            object: confirmation
-        )
-        if XCTWaiter.wait(for: [initialConfirmationSelected], timeout: 2) != .completed {
-            // Simulator text-entry focus can occasionally consume the first
-            // synthesized switch event even after Escape. Retry semantically
-            // only while the switch is still off.
+        // Simulator text-entry focus can occasionally consume the first
+        // synthesized switch event even after Escape. On a slow hosted runner
+        // a tap that did land can also take seconds to show, and a blind
+        // second tap then turns the switch back off. So wait long enough to
+        // see a late first tap, and tap again only while it still reads off.
+        var confirmationAttempts = 1
+        while confirmation.value as? String != "1" && confirmationAttempts < 3 {
+            let selected = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "value == '1'"),
+                object: confirmation
+            )
+            if XCTWaiter.wait(for: [selected], timeout: 5) == .completed { break }
             confirmation.tap()
+            confirmationAttempts += 1
         }
         let confirmationSelected = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value == '1'"),
             object: confirmation
         )
-        XCTAssertEqual(XCTWaiter.wait(for: [confirmationSelected], timeout: 3), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [confirmationSelected], timeout: 5), .completed)
         let approveButton = app.buttons["Approve"]
         let enabled = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "enabled == true"),
@@ -5216,6 +5325,11 @@ final class GunnAire_OpsUITests: XCTestCase {
             evidence.name = "Management - original \(kind.lowercased()) saved offline"
             evidence.lifetime = .keepAlways; self.add(evidence)
             XCTAssertEqual(savedCustomer.label, "Blue Ridge Dental")
+            let pdfStatus = app.staticTexts["BillingPDFQueueStatus"].firstMatch
+            XCTAssertTrue(pdfStatus.waitForExistence(timeout: 5),
+                          "Saving the original \(kind.lowercased()) must report the external PDF archive state.")
+            XCTAssertFalse(pdfStatus.label.contains("archived to Google Drive"),
+                           "An offline save cannot claim that Google Drive confirmed an archive.")
             if kind == "Invoice" {
                 let workType = app.descendants(matching: .any)["ManagementBillingSavedWorkType"]
                 XCTAssertTrue(workType.exists)
@@ -5252,10 +5366,25 @@ final class GunnAire_OpsUITests: XCTestCase {
         let save = app.buttons["SaveBillingDocument"]
         XCTAssertTrue(waitForHittable(save)); XCTAssertTrue(save.isEnabled); save.tap()
         let savedCustomer = app.staticTexts["ManagementBillingSavedCustomer"]
-        XCTAssertTrue(savedCustomer.waitForExistence(timeout: 5))
+        if !savedCustomer.waitForExistence(timeout: 10) {
+            let draftStatus = app.staticTexts["ManagementBillingDraftStatus"]
+            XCTFail("Estimate save did not reach confirmation: \(draftStatus.exists ? draftStatus.label : "No save status shown")")
+            return
+        }
         XCTAssertEqual(savedCustomer.label, "Blue Ridge Dental")
         XCTAssertTrue(app.staticTexts["Estimate Saved"].exists)
         XCTAssertFalse(app.buttons["SaveBillingDocument"].exists)
+        let quickBooksSend = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@", "SendEstimateQuickBooks-"
+        )).firstMatch
+        for _ in 0..<6 where !quickBooksSend.exists || !quickBooksSend.isHittable { app.swipeUp() }
+        XCTAssertTrue(quickBooksSend.exists, "The saved estimate must show its QuickBooks delivery route here.")
+        XCTAssertFalse(quickBooksSend.isEnabled, "A disconnected account cannot send through QuickBooks.")
+        let quickBooksIssue = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@", "SendEstimateQuickBooksIssue-"
+        )).firstMatch
+        XCTAssertTrue(quickBooksIssue.exists)
+        XCTAssertTrue(quickBooksIssue.label.contains("Connect QuickBooks in Settings"))
 
         let sendEstimate = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "SendEstimate-")).firstMatch
         for _ in 0..<6 where !sendEstimate.exists || !sendEstimate.isHittable { app.swipeUp() }
@@ -5287,7 +5416,7 @@ final class GunnAire_OpsUITests: XCTestCase {
         for _ in 0..<6 where !sendEstimate.exists || !sendEstimate.isHittable { app.swipeUp() }
         XCTAssertTrue(waitForHittable(sendEstimate))
         XCTAssertTrue(sendEstimate.isEnabled)
-        XCTAssertEqual(sendEstimate.label, "Prepare Estimate Email Draft")
+        XCTAssertEqual(sendEstimate.label, "Send Estimate by Email")
         let quickBooksSend = app.buttons["SendEstimateQuickBooks-A1000000-0000-4000-8000-000000000016"]
         XCTAssertTrue(quickBooksSend.exists, "Saved estimates must show the QuickBooks send route even when disconnected.")
         XCTAssertFalse(quickBooksSend.isEnabled, "A disconnected account cannot send through QuickBooks.")
@@ -5296,6 +5425,73 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertTrue(quickBooksIssue.label.contains("Connect QuickBooks in Settings"))
         sendEstimate.tap()
         assertEstimateMailDraft(app)
+        app.buttons["MailSendButton"].tap()
+        let status = app.staticTexts["MailComposeStatus"]
+        XCTAssertTrue(status.waitForExistence(timeout: 4), "A rejected fixture send must leave the estimate and PDF available for correction.")
+        XCTAssertTrue(app.navigationBars["Send Estimate"].exists)
+        XCTAssertEqual(app.textFields["MailComposeTo"].value as? String, "office@example.com")
+        XCTAssertTrue(app.buttons["MailSendButton"].isEnabled)
+        XCTAssertFalse(app.staticTexts["Message sent."].exists)
+    }
+
+    @MainActor
+    func testUnconfirmedEstimateSendReopensOriginalLockedDraft() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting",
+            "-appStoreScreenshotFixtures", "-uiTestSeedCollectibleJob", "-uiTestSeedPendingEstimate",
+            "-uiTestForceQuickBooksDisconnected", "-uiTestSeedMailInbox", "-uiTestMailUnconfirmedSend"]
+        app.launchEnvironment["GUNNAIRE_BACKEND_AUTH_MODE"] = "disabled-for-screenshot"
+        app.launch()
+        revealSidebarDestination("Estimates", in: app).tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Blue Ridge Dental")).firstMatch
+        for _ in 0..<14 where !row.exists || !row.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(row)); row.tap()
+        let send = app.buttons["SendEstimate-A1000000-0000-4000-8000-000000000016"]
+        for _ in 0..<6 where !send.exists || !send.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(send)); send.tap()
+        assertEstimateMailDraft(app)
+        app.buttons["MailSendButton"].tap()
+        let status = app.staticTexts["MailComposeStatus"]
+        XCTAssertTrue(status.waitForExistence(timeout: 4))
+        XCTAssertTrue(status.label.contains("Check Sent in Gmail"))
+        XCTAssertFalse(app.buttons["MailSendButton"].isEnabled)
+        app.navigationBars["Send Estimate"].buttons["Close"].tap()
+        XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 8))
+        revealSidebarDestination("Estimates", in: app).tap()
+        for _ in 0..<14 where !row.exists || !row.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(row)); row.tap()
+        for _ in 0..<6 where !send.exists || !send.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(send)); send.tap()
+        XCTAssertTrue(app.navigationBars["Send Estimate"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["MailComposeStatus"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["MailSendButton"].isEnabled, "An uncertain first attempt cannot become a fresh send.")
+        XCTAssertEqual(app.textFields["MailComposeTo"].value as? String, "office@example.com")
+    }
+
+    @MainActor
+    func testEstimateMailOriginSwitchHidesRecipientAndPDF() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting",
+            "-appStoreScreenshotFixtures", "-uiTestSeedCollectibleJob", "-uiTestSeedPendingEstimate",
+            "-uiTestForceQuickBooksDisconnected", "-uiTestSeedMailInbox", "-uiTestMailOriginSwitch"]
+        app.launchEnvironment["GUNNAIRE_BACKEND_AUTH_MODE"] = "disabled-for-screenshot"
+        app.launch()
+        revealSidebarDestination("Estimates", in: app).tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Blue Ridge Dental")).firstMatch
+        for _ in 0..<14 where !row.exists || !row.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(row)); row.tap()
+        let send = app.buttons["SendEstimate-A1000000-0000-4000-8000-000000000016"]
+        for _ in 0..<6 where !send.exists || !send.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(send)); send.tap()
+        let alert = app.alerts["Estimate Email Needs Attention"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 8))
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "signed-in account changed")).firstMatch.exists)
+        XCTAssertFalse(app.textFields["MailComposeTo"].exists)
+        XCTAssertFalse(app.navigationBars["Send Estimate"].exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", ".pdf")).firstMatch.exists)
+        alert.buttons["OK"].tap()
+        XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.textFields["MailComposeTo"].exists)
     }
 
     @MainActor
@@ -5338,8 +5534,37 @@ final class GunnAire_OpsUITests: XCTestCase {
     }
 
     @MainActor
+    func testCurrentJobEstimateShowsQuickBooksSendAndPublicationBlocker() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-enableSplashVideo", "NO", "-disableCloudKitForTesting",
+            "-uiTestAuthenticatedAdmin", "-uiTestSeedCollectibleJob",
+            "-uiTestSeedPendingEstimate", "-uiTestForceQuickBooksConnected"]
+        app.launch()
+
+        revealSidebarDestination("Schedule & Jobs", in: app).tap()
+        let documentation = app.buttons["OpenDocumentation-A1000000-0000-4000-8000-000000000002"]
+        for _ in 0..<6 where !documentation.exists || !documentation.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(documentation))
+        documentation.tap()
+        let stagePicker = app.segmentedControls["JobDocumentationStagePicker"]
+        XCTAssertTrue(stagePicker.waitForExistence(timeout: 3))
+        stagePicker.buttons["Billing"].tap()
+
+        let send = app.buttons["SendEstimateQuickBooks-A1000000-0000-4000-8000-000000000016"]
+        for _ in 0..<10 where !send.exists || !send.isHittable { app.swipeUp() }
+        XCTAssertTrue(send.exists, "The job estimate must expose its QuickBooks send action directly.")
+        XCTAssertFalse(send.isEnabled, "A connection cannot send an estimate before its QuickBooks identity is confirmed.")
+        let issue = app.staticTexts["SendEstimateQuickBooksIssue-A1000000-0000-4000-8000-000000000016"]
+        XCTAssertTrue(issue.exists)
+        XCTAssertTrue(issue.label.contains("Sync Saved Estimate"))
+        XCTAssertTrue(app.buttons["SyncSavedEstimate-A1000000-0000-4000-8000-000000000016"].exists,
+                      "The same job card must offer company-verified publication for an unsynced estimate.")
+        XCTAssertFalse(app.staticTexts["Message sent."].exists)
+    }
+
+    @MainActor
     private func assertEstimateMailDraft(_ app: XCUIApplication) {
-        let composeAppeared = app.navigationBars["Compose"].waitForExistence(timeout: 8)
+        let composeAppeared = app.navigationBars["Send Estimate"].waitForExistence(timeout: 8)
         if !composeAppeared { retainNavigationFailure(app, name: "Estimate email draft did not open") }
         XCTAssertTrue(composeAppeared)
         let recipient = app.textFields["MailComposeTo"]
@@ -5355,9 +5580,11 @@ final class GunnAire_OpsUITests: XCTestCase {
         ))
         XCTAssertTrue(estimatePDFs.firstMatch.waitForExistence(timeout: 4))
         XCTAssertEqual(estimatePDFs.count, 1, "Attach the saved estimate PDF exactly once.")
+        XCTAssertTrue(app.staticTexts["EstimateMailReviewNote"].exists)
         let draftStatus = app.staticTexts["MailDraftSaveStatus"]
         XCTAssertTrue(draftStatus.waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["MailSendButton"].isEnabled)
+        XCTAssertEqual(app.buttons["MailSendButton"].label, "Send Estimate")
         XCTAssertFalse(app.staticTexts["MailComposeStatus"].exists, "Opening a draft must not attempt transmission.")
         XCTAssertFalse(app.staticTexts["Message sent."].exists)
     }
@@ -5372,7 +5599,12 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertTrue(waitForHittable(customer)); customer.tap()
         XCTAssertTrue(app.navigationBars["Customer"].waitForExistence(timeout: 4))
         let choice = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Blue Ridge Dental")).firstMatch
-        XCTAssertTrue(waitForHittable(choice)); choice.tap()
+        // Hosted accessibility queries were still in flight when the former
+        // ten-second deadline interrupted this otherwise visible customer row.
+        let customerReady = waitForHittable(choice, timeout: 20)
+        if !customerReady { retainNavigationFailure(app, name: "Invoice customer selection not ready") }
+        XCTAssertTrue(customerReady)
+        choice.tap()
         let search = app.textFields["Search items to add"]
         for _ in 0..<8 where !search.exists || !search.isHittable { app.swipeUp() }
         XCTAssertTrue(waitForHittable(search))
@@ -5489,9 +5721,12 @@ final class GunnAire_OpsUITests: XCTestCase {
                 XCTAssertEqual(settledValue(of: field, equals: value), value)
                 return
             }
-            let prior = field.value as? String ?? ""
-            field.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
-            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: prior.count) + value)
+            let clearID = identifier == "BundleQuantity" ? "ClearBundleQuantity" : "ClearBundleMemberQuantity"
+            let clear = app.buttons[clearID]
+            XCTAssertTrue(clear.waitForExistence(timeout: 4))
+            clear.tap()
+            field.tap()
+            field.typeText(value)
             XCTAssertEqual(settledValue(of: field, equals: value), value)
         }
         let customer = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Select Customer")).firstMatch
@@ -5551,15 +5786,13 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertTrue(composerNavigation.buttons["SaveBillingDocument"].waitForExistence(timeout: 4),
                       "Create must stay in the sheet toolbar, not below the visible form.")
         XCTAssertEqual(app.buttons.matching(identifier: "SaveBillingDocument").count, 1)
-        // The last pinned override in this file, and CI has now failed it in two
-        // of the three composer variants on two different branches. The 4 s is
-        // consumed by the wait's OWN evaluation cost, not by an unready control:
-        // the captured log shows `Checking existence of Keyboard` followed by two
-        // retries inside the bound. The hardware variant also still has the
-        // keyboard up here, so the keyboard-overlap branch runs. Use the 10 s
-        // default the helper already carries for this reason; it returns the
-        // moment the control is hittable, so a passing run is unaffected.
-        XCTAssertTrue(waitForHittable(save))
+        // A single accessibility predicate can consume the four-second override
+        // on CI. Use the same bounded readiness wait as the bundle editors.
+        let saveIsHittable = waitForHittable(save)
+        if !saveIsHittable {
+            retainNavigationFailure(app, name: "Edited \(kind.lowercased()) primary action is not reachable")
+        }
+        XCTAssertTrue(saveIsHittable, "The edited document must be saveable from its toolbar.")
         XCTAssertTrue(composerNavigation.frame.contains(save.frame), "The full primary action must be visible.")
         XCTAssertTrue(save.isEnabled); save.tap()
         let savedCustomer = app.staticTexts["ManagementBillingSavedCustomer"]
@@ -7260,6 +7493,52 @@ final class GunnAire_OpsUITests: XCTestCase {
     }
 
     @MainActor
+    func testEditedCustomerAddressAsksAboutTheServiceLocationAndIsSaved() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-enableSplashVideo", "NO",
+            "-disableCloudKitForTesting",
+            "-uiTestAuthenticatedAdmin",
+            "-uiTestSeedCollectibleJob"
+        ]
+        app.launch()
+
+        revealSidebarDestination("Customers", in: app).tap()
+        XCTAssertTrue(app.navigationBars["Customers"].waitForExistence(timeout: 10))
+        let record = app.buttons["OpenCustomerRecord-A1000000-0000-4000-8000-000000000001"]
+        for _ in 0..<5 where !record.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(record))
+        record.tap()
+
+        let editor = app.navigationBars["Edit Customer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        let phone = app.textFields["CustomerRecordPhone"]
+        for _ in 0..<4 where !phone.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(phone))
+        replaceText(in: phone, with: "555-0177")
+        let address = app.descendants(matching: .any)["CustomerRecordAddress"].firstMatch
+        XCTAssertTrue(waitForHittable(address))
+        replaceText(in: address, with: "40 Oak Ave, Durham, NC 27701")
+        editor.buttons["Save"].tap()
+
+        let question = app.alerts["Update the service location too?"]
+        XCTAssertTrue(question.waitForExistence(timeout: 5))
+        question.buttons["Update Both"].tap()
+        XCTAssertTrue(app.navigationBars["Customers"].waitForExistence(timeout: 10))
+
+        for _ in 0..<5 where !record.isHittable { app.swipeUp() }
+        XCTAssertTrue(waitForHittable(record))
+        record.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        for _ in 0..<4 where !phone.isHittable { app.swipeUp() }
+        XCTAssertEqual(phone.value as? String, "555-0177")
+        XCTAssertEqual(address.value as? String, "40 Oak Ave, Durham, NC 27701")
+        app.segmentedControls["CustomerProfileWorkspacePicker"].buttons["Systems"].tap()
+        XCTAssertTrue(app.staticTexts["40 Oak Ave, Durham, NC 27701"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testCustomerRecordUsesFocusedOperationalWorkspaces() throws {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
@@ -8799,7 +9078,15 @@ final class GunnAire_OpsUITests: XCTestCase {
         requireKeyboardDismissed()
         let date = app.textFields["InventoryOpeningDate"]
         for _ in 0..<8 where !date.isHittable { composeForm.swipeUp() }
-        XCTAssertTrue(waitForHittable(date)); replaceText(in: date, with: "2026-09-08")
+        XCTAssertTrue(waitForHittable(date))
+        // On CI this entry has intermittently left the app never reporting
+        // idle again (every later action waits 60 s). Keep what is on screen
+        // when it happens; healthy entry takes a few seconds.
+        let dateEntryStart = Date()
+        replaceText(in: date, with: "2026-09-08")
+        if Date().timeIntervalSince(dateEntryStart) > 30 {
+            retainNavigationFailure(app, name: "Inventory date entry did not settle")
+        }
         let typed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "2026-09-08"), object: date)
         XCTAssertEqual(XCTWaiter.wait(for: [typed], timeout: 5), .completed)
         XCTAssertTrue(waitForHittable(done)); done.tap()
@@ -8900,8 +9187,17 @@ final class GunnAire_OpsUITests: XCTestCase {
         // entry so the exact-value assertions still detect selection failures.
         app.typeKey(XCUIKeyboardKey.shift.rawValue, modifierFlags: [])
         savedQuantity.tap()
+        // Changing from the software keyboard to hardware input can move the
+        // sheet. Confirm focus and an unobstructed action before Command-A.
+        let hardwareReady = waitForHittable(done)
+        if !hardwareReady { retainNavigationFailure(app, name: "Inventory keyboard transition did not settle") }
+        XCTAssertTrue(hardwareReady, "The inventory editor must be active before hardware selection.")
+        let hardwareEntryStart = Date()
         savedQuantity.typeKey("a", modifierFlags: .command)
         for key in "6.5" { savedQuantity.typeKey(String(key), modifierFlags: []) }
+        if Date().timeIntervalSince(hardwareEntryStart) > 30 {
+            retainNavigationFailure(app, name: "Hardware inventory selection or entry did not settle")
+        }
         let hardwareDraft = settledValue(of: savedQuantity, equals: "6.5")
         if hardwareDraft != "6.5" {
             retainNavigationFailure(app, name: "Hardware quantity draft did not retain the full decimal")
@@ -9013,10 +9309,6 @@ final class GunnAire_OpsUITests: XCTestCase {
         let create = app.buttons["CreateQuickBooksCatalogItem"]
         XCTAssertTrue(create.isEnabled)
 
-        // Establish hardware input before the quantity field owns focus,
-        // matching the bundle keyboard test. Replacement still gets one
-        // Command-A and must preserve every exact decimal character.
-        app.typeKey(XCUIKeyboardKey.shift.rawValue, modifierFlags: [])
         app.segmentedControls["QuickBooksCatalogItemType"].buttons["Inventory"].tap()
         let form = app.collectionViews["CatalogItemComposeForm"]
         let quantity = app.textFields["InventoryOpeningQuantity"]
@@ -9024,30 +9316,27 @@ final class GunnAire_OpsUITests: XCTestCase {
         XCTAssertTrue(waitForHittable(quantity))
         let initialQuantity = quantity.value as? String ?? ""
         XCTAssertTrue(initialQuantity.isEmpty || initialQuantity == quantity.placeholderValue)
-        quantity.tap()
-        var enteredHardwareQuantity = ""
-        for key in "4.25" {
-            quantity.typeKey(String(key), modifierFlags: [])
-            enteredHardwareQuantity.append(key)
-            XCTAssertEqual(settledValue(of: quantity, equals: enteredHardwareQuantity),
-                           enteredHardwareQuantity)
-        }
-        XCTAssertEqual(settledValue(of: quantity, equals: "4.25"), "4.25")
-        quantity.typeKey("a", modifierFlags: .command)
-        var expectedHardwareQuantity = ""
-        for key in "6.5" {
-            quantity.typeKey(String(key), modifierFlags: [])
-            expectedHardwareQuantity.append(key)
-            XCTAssertEqual(settledValue(of: quantity, equals: expectedHardwareQuantity),
-                           expectedHardwareQuantity)
-        }
-        XCTAssertEqual(settledValue(of: quantity, equals: "6.5"), "6.5")
-        requireContextualControl("Inventory action after hardware-style input")
+        // The companion largest-text inventory setup test keeps the hardware
+        // Command-A/per-key decimal coverage. This rotation acceptance focuses
+        // the same field in landscape and verifies exact decimal replacement
+        // without letting XCTest's hardware-key idle wait dominate the layout
+        // assertion this test owns.
+        replaceInventoryQuantityText(app, quantity, in: form, with: "4.25")
+        XCTAssertEqual(quantity.value as? String, "4.25")
+        replaceInventoryQuantityText(app, quantity, in: form, with: "6.5", alreadyFocused: true)
+        XCTAssertEqual(quantity.value as? String, "6.5")
+        requireContextualControl("Inventory action after exact quantity entry")
         rotateDevice(to: .portrait)
         requireContextualControl("Inventory action after returning to portrait")
         done.tap(); requireEditingEnded()
         XCTAssertEqual(quantity.value as? String, "6.5")
-        XCTAssertTrue(waitForHittable(app.buttons["Cancel"])); app.buttons["Cancel"].tap()
+        // On the hosted iPad the first post-rotation hit test took
+        // more than ten seconds while checking the keyboard and Cancel.
+        let cancelCatalog = app.buttons["Cancel"]
+        let cancelReady = waitForHittable(cancelCatalog, timeout: 20)
+        if !cancelReady { retainNavigationFailure(app, name: "Catalog Cancel unavailable after keyboard dismissal") }
+        XCTAssertTrue(cancelReady, "Cancel must remain tappable after returning to portrait.")
+        cancelCatalog.tap()
         XCTAssertTrue(app.navigationBars["QuickBooks Management"].waitForExistence(timeout: 10))
         XCTAssertTrue(waitForHittable(addItem)); addItem.tap()
         XCTAssertTrue(navigation.waitForExistence(timeout: 3))
@@ -10611,7 +10900,7 @@ final class GunnAire_OpsUITests: XCTestCase {
             "App window did not finish rotating for screenshot \(name)"
         )
         afterLaunch(app)
-        refreshPersistentSidebarIfNeeded(app, screenshotName: name)
+        settlePersistentSidebarForScreenshot(app, screenshotName: name)
         waitForAppStoreScreenshotSurfaceToSettle(app, screenshotName: name)
 
         let accountIdentity = app.staticTexts["SidebarAccountIdentity"]
@@ -10642,15 +10931,14 @@ final class GunnAire_OpsUITests: XCTestCase {
     }
 
     @MainActor
-    private func refreshPersistentSidebarIfNeeded(
+    private func settlePersistentSidebarForScreenshot(
         _ app: XCUIApplication,
         screenshotName: String
     ) {
-        // On iPad, a rapid fixture relaunch can occasionally leave the
-        // system-owned split-view column in an intermediate clipping mask
-        // even though the requested route is ready. Close and reopen the
-        // persistent sidebar through its native control so every retained
-        // image reflects the normal settled layout.
+        // Rapid fixture relaunches can leave iPadOS's split-view sidebar in
+        // an incomplete clipping transition even when its accessibility tree
+        // says it is ready. Capture the unobscured detail surface after the
+        // native sidebar closes; production sidebar behavior is unchanged.
         let accountIdentity = app.staticTexts["SidebarAccountIdentity"]
         guard accountIdentity.exists, accountIdentity.isHittable else { return }
 
@@ -10659,15 +10947,14 @@ final class GunnAire_OpsUITests: XCTestCase {
         ).firstMatch
         guard sidebarButton.waitForExistence(timeout: 2) else { return }
         sidebarButton.tap()
-
-        let reopenedSidebarButton = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS[c] %@", "sidebar")
-        ).firstMatch
-        XCTAssertTrue(reopenedSidebarButton.waitForExistence(timeout: 2))
-        reopenedSidebarButton.tap()
-        XCTAssertTrue(
-            accountIdentity.waitForExistence(timeout: 3) && accountIdentity.isHittable,
-            "Persistent iPad sidebar did not reopen for \(screenshotName)"
+        let sidebarClosed = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in !accountIdentity.isHittable },
+            object: nil
+        )
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [sidebarClosed], timeout: 5),
+            .completed,
+            "Persistent iPad sidebar did not close for \(screenshotName)"
         )
     }
 

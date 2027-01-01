@@ -18,11 +18,15 @@ struct GoogleCalendarWorkflowTests {
         var failPatch = false
         var rejectedCreateStatus: Int?
         var deniedEventCalendarID: String?
+        var createdEventReadbackStatus: Int?
+        var inspectionNextPageToken: String?
+        var inspectionCalendarListNextPageToken: String?
         var excludedWindowCalendarIDs: Set<String> = []
         var beforeReply: ((URLRequest) async throws -> Void)?
         var afterWrite: ((URLRequest) throws -> Void)?
         lazy var auth = GoogleAuthManager(testTokens: .init(accessToken: "fixture-only",
-            refreshToken: nil, idToken: nil, expiration: .distantFuture), email: email,
+            refreshToken: nil, idToken: nil, expiration: .distantFuture,
+            scopeSignature: Config.Google.scopeSignature(for: [Config.Google.calendarScope])), email: email,
             businessEmail: { self.email }) { [unowned self] request in
                 self.requests.append(request)
                 try await self.beforeReply?(request)
@@ -106,11 +110,24 @@ struct GoogleCalendarWorkflowTests {
             var payload: [String: Any] = [:]
             if path.hasSuffix("/calendarList") {
                 payload = ["items": calendarList]
+                if request.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) })?.queryItems?
+                    .contains(where: { $0.name == "maxResults" && $0.value == "25" }) == true,
+                   let inspectionCalendarListNextPageToken {
+                    payload["nextPageToken"] = inspectionCalendarListNextPageToken
+                }
             } else if request.httpMethod == "GET" && path.hasSuffix("/events") {
                 payload = ["items": excludedWindowCalendarIDs.contains(calendar) ? [] :
                     remote.filter { $0.key.hasPrefix(calendar + "|") }.map(\.value)]
+                if request.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) })?.queryItems?
+                    .contains(where: { $0.name == "maxResults" && $0.value == "100" }) == true,
+                   let inspectionNextPageToken {
+                    payload["nextPageToken"] = inspectionNextPageToken
+                }
             } else if request.httpMethod == "GET" {
-                if calendar == deniedEventCalendarID { status = 403 }
+                if remote[key(calendar, id)] != nil,
+                   requests.contains(where: { $0.httpMethod == "POST" }),
+                   let createdEventReadbackStatus { status = createdEventReadbackStatus }
+                else if calendar == deniedEventCalendarID { status = 403 }
                 else if let existing = remote[key(calendar, id)] { payload = existing }
                 else { status = 404 }
             } else if request.httpMethod == "POST" {
@@ -158,10 +175,137 @@ struct GoogleCalendarWorkflowTests {
         try f.context.save()
         let result = await (try f.flow()).run { try await GoogleCalendarScheduleSync.synchronize(workflow: $0) }
         #expect(try result.get().contains("Published 1"))
+        #expect(try !result.get().contains("Review Google publication"))
         #expect(f.writes.count == 1)
         #expect(!GoogleCalendarScheduleSync.needsOutboundSync(f.call))
         _ = try await (try f.flow()).run { try await GoogleCalendarScheduleSync.synchronize(workflow: $0) }.get()
         #expect(f.writes.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func pendingCustomerDoesNotBlockOtherCalendarJobsAndRecoversOnce(backgroundOnly: Bool) async throws {
+        let f = try Fixture()
+        f.call.scheduledDate = Date().addingTimeInterval(7200)
+        let pendingAt = Date()
+        let incomplete = ServiceCall(googleCalendarID: "primary", googleEventManagedByApp: true,
+            eventTitle: "Waiting for customer", type: .repair,
+            scheduledDate: f.call.scheduledDate.addingTimeInterval(-3600), duration: 3600,
+            customer: f.customer)
+        f.context.insert(incomplete)
+        incomplete.customer = nil
+        incomplete.googleCalendarPendingAt = pendingAt
+        try f.context.save()
+
+        let first = try await (try f.flow()).run {
+            let outcome = try await GoogleCalendarScheduleSync.publishPending(workflow: $0,
+                pageSize: 2, maximumPages: backgroundOnly ? 1 : nil,
+                maximumPublications: backgroundOnly ? 1 : nil,
+                backgroundCandidatesOnly: backgroundOnly)
+            #expect(outcome.published == 1)
+            #expect(outcome.reviewErrors.count == 1)
+            #expect(outcome.reviewErrors.first?.contains("customer") == true)
+            return "First batch completed"
+        }.get()
+        #expect(first == "First batch completed")
+        #expect(incomplete.customer == nil)
+        #expect(incomplete.googleCalendarPendingAt == pendingAt)
+        #expect(incomplete.googleEventID == nil)
+        #expect(incomplete.googleEventConfirmedAt == nil)
+        #expect(f.call.googleEventConfirmedAt != nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        #expect(f.remote[f.key(f.email, GoogleCalendarScheduleSync.eventID(for: incomplete.id))] == nil)
+
+        incomplete.customer = f.customer
+        try f.context.save()
+        for expectedPublications in [1, 0] {
+            _ = try await (try f.flow()).run {
+                let outcome = try await GoogleCalendarScheduleSync.publishPending(workflow: $0,
+                    pageSize: 2, maximumPages: backgroundOnly ? 1 : nil,
+                    maximumPublications: backgroundOnly ? 1 : nil,
+                    backgroundCandidatesOnly: backgroundOnly)
+                #expect(outcome.published == expectedPublications)
+                #expect(outcome.reviewErrors.isEmpty)
+                return "Recovery completed"
+            }.get()
+        }
+        #expect(incomplete.googleEventConfirmedAt != nil)
+        #expect(incomplete.googleCalendarPendingAt == nil)
+        #expect(incomplete.googleEventID == GoogleCalendarScheduleSync.eventID(for: incomplete.id))
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 2)
+    }
+
+    @Test(arguments: [3, 8, 10])
+    func backgroundCalendarFailuresRotateWithoutLosingPendingJobs(jobCount: Int) async throws {
+        let f = try Fixture()
+        f.call.scheduledDate = Date().addingTimeInterval(3600)
+        var calls = [f.call]
+        for index in 1..<jobCount {
+            let call = ServiceCall(googleCalendarID: "primary", googleEventManagedByApp: true,
+                eventTitle: "Background fixture \(index)", type: .repair,
+                scheduledDate: f.call.scheduledDate.addingTimeInterval(TimeInterval(index * 3600)),
+                duration: 3600, customer: f.customer)
+            f.context.insert(call)
+            calls.append(call)
+        }
+        try f.context.save()
+        let expectedIDs = calls.map { GoogleCalendarScheduleSync.eventID(for: $0.id) }
+        var attemptedIDs: [String] = []
+        f.beforeReply = { request in
+            guard request.httpMethod == "GET", let url = request.url,
+                  url.path.contains("/events/") else { return }
+            attemptedIDs.append(url.lastPathComponent)
+            throw URLError(.timedOut)
+        }
+        var cursor = 0
+        for _ in 0..<(jobCount * 2) {
+            let previousAttempts = attemptedIDs.count
+            let result = await (try f.flow()).run {
+                let outcome = try await GoogleCalendarScheduleSync.publishPending(workflow: $0,
+                    pageSize: 8, maximumPages: 1, maximumPublications: 1,
+                    startingOffset: cursor, backgroundCandidatesOnly: true,
+                    onBackgroundPage: { cursor = $0 })
+                return "Published \(outcome.published)"
+            }
+            failed(result)
+            #expect(attemptedIDs.count == previousAttempts + 1)
+            #expect(f.writes.isEmpty)
+        }
+        #expect(attemptedIDs == expectedIDs + expectedIDs)
+        #expect(calls.allSatisfy { $0.googleEventID == nil && $0.googleEventConfirmedAt == nil })
+        #expect(calls.allSatisfy { GoogleCalendarScheduleSync.needsOutboundSync($0) })
+
+        f.beforeReply = nil
+        for _ in 0..<(jobCount * 2) {
+            let previousWrites = f.writes.count
+            _ = try await (try f.flow()).run {
+                let outcome = try await GoogleCalendarScheduleSync.publishPending(workflow: $0,
+                    pageSize: 8, maximumPages: 1, maximumPublications: 1,
+                    startingOffset: cursor, backgroundCandidatesOnly: true,
+                    onBackgroundPage: { cursor = $0 })
+                #expect(outcome.published <= 1)
+                return "Published \(outcome.published)"
+            }.get()
+            #expect(f.writes.count <= previousWrites + 1)
+        }
+        #expect(calls.allSatisfy { $0.googleEventConfirmedAt != nil && $0.googleCalendarPendingAt == nil })
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == jobCount)
+        #expect(f.remote.count == jobCount)
+    }
+
+    @Test func directCalendarPublicationStillRejectsAnUnresolvedCustomerBeforeRequests() async throws {
+        let f = try Fixture()
+        f.call.customer = nil
+        try f.context.save()
+        let result = try await f.publish()
+        switch result {
+        case .success:
+            Issue.record("An incomplete appointment must not be sent to Google.")
+        case .failure(let error):
+            #expect(error as? GoogleCalendarWorkflowError == .identity)
+        }
+        #expect(f.requests.isEmpty)
+        #expect(f.call.googleEventID == nil)
+        #expect(f.call.googleEventConfirmedAt == nil)
     }
 
     @Test func verifiedWritableSelectionPublishesOnThatCalendarWithoutPrimaryRetarget() async throws {
@@ -254,6 +398,32 @@ struct GoogleCalendarWorkflowTests {
         #expect(!GoogleCalendarScheduleSync.hasPotentialOutboundSync(in: f.context))
     }
 
+    @Test func failedAutomaticRecoveryRetriesOnlySavedPendingCalendarWork() throws {
+        let fixture = try Fixture(linked: true)
+        let failed: Result<Void, Error> = .failure(GoogleCalendarWorkflowError.unconfirmedWrite)
+        let succeeded: Result<Void, Error> = .success(())
+
+        fixture.call.googleEventConfirmedAt = nil
+        fixture.call.googleCalendarPendingAt = Date()
+        try fixture.context.save()
+        #expect(AutomaticOutboundSync.calendarRecoveryFollowUp(
+            result: failed, queued: false,
+            hasPendingOutbound: GoogleCalendarScheduleSync.hasPotentialOutboundSync(in: fixture.context)) == .retryPending)
+
+        fixture.call.googleEventConfirmedAt = Date()
+        fixture.call.googleCalendarPendingAt = nil
+        try fixture.context.save()
+        #expect(AutomaticOutboundSync.calendarRecoveryFollowUp(
+            result: failed, queued: false,
+            hasPendingOutbound: GoogleCalendarScheduleSync.hasPotentialOutboundSync(in: fixture.context)) == .none)
+        #expect(AutomaticOutboundSync.calendarRecoveryFollowUp(
+            result: succeeded, queued: false, hasPendingOutbound: true) == .none)
+        #expect(AutomaticOutboundSync.calendarRecoveryFollowUp(
+            result: failed, queued: true, hasPendingOutbound: true) == .queuedPass)
+        #expect(AutomaticOutboundSync.calendarRecoveryFollowUp(
+            result: succeeded, queued: true, hasPendingOutbound: false) == .queuedPass)
+    }
+
     @Test func scheduleReconnectWakeRequiresActiveAuthorizedDispatcher() throws {
         let f = try Fixture()
         f.call.googleCalendarPendingAt = Date()
@@ -330,7 +500,520 @@ struct GoogleCalendarWorkflowTests {
         _ = try await (try f.flow()).run { try await GoogleCalendarScheduleSync.synchronize(workflow: $0) }.get()
         #expect(f.writes.isEmpty)
         f.call.googleEventManagedByApp = false
+        #expect(ScheduleGoogleLinkStatus.needsUnlinkedReview(f.call))
+        #expect(ScheduleGoogleLinkStatus.unlinkedReviewGuidance(f.call,
+            connectedGoogleEmail: f.email)?.contains("saving this job will not publish it") == true)
+    }
+
+    @Test func legacyUnlinkedJobShowsReviewWithoutAutomaticGoogleWrite() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        f.call.scheduledDate = Date().addingTimeInterval(3600)
+        try f.context.save()
+
+        #expect(ScheduleGoogleLinkStatus.needsUnlinkedReview(f.call))
+        #expect(ScheduleGoogleLinkStatus.unlinkedReviewGuidance(f.call,
+            connectedGoogleEmail: f.email)?.contains(f.email) == true)
+        let disconnectedGuidance = try #require(ScheduleGoogleLinkStatus.unlinkedReviewGuidance(
+            f.call, connectedGoogleEmail: nil))
+        #expect(disconnectedGuidance.contains("your intended Google account"))
+        #expect(disconnectedGuidance.contains("Review Google publication"))
+        #expect(!disconnectedGuidance.contains("connected Google account"))
+        #expect(!GoogleCalendarScheduleSync.needsOutboundSync(f.call))
+        let queued = try ServiceCallCalendarOutbox.save(f.call) { try f.context.save() }
+        #expect(!queued)
+        #expect(f.call.googleCalendarPendingAt == nil)
+
+        let result = try await (try f.flow()).run {
+            try await GoogleCalendarScheduleSync.synchronize(workflow: $0, verifyConfirmedCalls: [f.call])
+        }.get()
+        #expect(f.writes.isEmpty)
+        #expect(f.call.googleEventID == nil)
+        #expect(result.contains("Review Google publication"))
+        #expect(result.contains("not published"))
+        #expect(result.contains("1 displayed scheduled job has no Google event link and was not published"))
+        #expect(result.contains(f.email))
+        #expect(result.contains("another account or time slot"))
+
+        let background = try await (try f.flow()).run {
+            try await GoogleCalendarScheduleSync.synchronize(workflow: $0)
+        }.get()
+        #expect(background.contains("No pending app-managed calendar updates were published"))
+        #expect(background.contains("Older scheduled jobs without a Google event link are not included"))
+        #expect(f.writes.isEmpty)
+
+        f.call.googleEventID = "existing-external-event"
         #expect(!ScheduleGoogleLinkStatus.needsUnlinkedReview(f.call))
+        #expect(ScheduleGoogleLinkStatus.unlinkedReviewGuidance(f.call,
+            connectedGoogleEmail: f.email) == nil)
+        f.call.googleEventID = nil
+        f.call.status = .completed
+        #expect(!ScheduleGoogleLinkStatus.needsUnlinkedReview(f.call))
+    }
+
+    @Test func legacyReviewCountDeduplicatesVisibleJobsAndExcludesCompletedWork() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        f.call.scheduledDate = Date().addingTimeInterval(3600)
+        let second = ServiceCall(googleCalendarID: "primary", googleEventManagedByApp: false,
+            eventTitle: "Second visit", type: .repair,
+            scheduledDate: Date().addingTimeInterval(7200), duration: 3600,
+            customer: f.customer, notes: "Synthetic appointment")
+        let completed = ServiceCall(googleCalendarID: "primary", googleEventManagedByApp: false,
+            eventTitle: "Completed visit", type: .repair,
+            scheduledDate: Date().addingTimeInterval(10_800), duration: 3600,
+            customer: f.customer, notes: "Synthetic completed appointment")
+        completed.status = .completed
+        f.context.insert(second)
+        f.context.insert(completed)
+        try f.context.save()
+
+        #expect(ScheduleGoogleLinkStatus.unlinkedReviewCount(
+            selectedDay: [f.call, second, completed], upcoming: [second, f.call]) == 2)
+        let result = try await (try f.flow()).run {
+            try await GoogleCalendarScheduleSync.synchronize(workflow: $0,
+                verifyConfirmedCalls: [f.call, second, f.call, completed])
+        }.get()
+        #expect(result.contains("2 displayed scheduled jobs have no Google event link and were not published"))
+        #expect(result.contains("another account or time slot"))
+        #expect(f.requests.filter { $0.httpMethod == "GET" }.count > 0)
+        #expect(f.writes.isEmpty)
+        #expect(f.call.googleEventID == nil)
+        #expect(second.googleEventID == nil)
+    }
+
+    @Test func completedUnlinkedJobDoesNotWarnAboutCurrentGooglePublication() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        f.call.status = .completed
+        try f.context.save()
+
+        let message = try await (try f.flow()).run {
+            try await GoogleCalendarScheduleSync.synchronize(workflow: $0, verifyConfirmedCalls: [f.call])
+        }.get()
+        #expect(!message.contains("Review Google publication"))
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func legacyInspectionFindsGoogleChosenIDAtSavedTimeWithoutWriting() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        f.remote[f.key(f.email, "google-chosen-id")] = f.event(id: "google-chosen-id", managed: false)
+        try f.context.save()
+
+        let inspection = try await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: f.flow(scope: [f.call])).get()
+        #expect(!inspection.noMatchWithinScope)
+        #expect(inspection.candidates.count == 1)
+        #expect(inspection.candidates.first?.eventID == "google-chosen-id")
+        #expect(inspection.candidates.first?.reason == .sameSchedule)
+        #expect(f.writes.isEmpty)
+        #expect(f.call.googleEventID == nil)
+    }
+
+    @Test func legacyInspectionFindsJobMarkerAtDifferentTime() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        f.remote[f.key(f.email, "marker-event")] = f.event(id: "marker-event",
+            start: f.call.scheduledDate.addingTimeInterval(30 * 60))
+        try f.context.save()
+
+        let inspection = try await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: f.flow(scope: [f.call])).get()
+        #expect(inspection.candidates.first?.reason == .appMarker)
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func legacyInspectionFindsDeterministicIDOnAnotherCalendar() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        let other = "moved-calendar@example.invalid"
+        let deterministicID = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+        f.calendarList.append(["id": other, "accessRole": "writer"])
+        f.remote[f.key(other, deterministicID)] = f.event(id: deterministicID, managed: false)
+        try f.context.save()
+
+        let inspection = try await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: f.flow(scope: [f.call])).get()
+        #expect(inspection.originalCalendarID == f.email)
+        #expect(inspection.candidates.first?.calendarID == other)
+        #expect(inspection.candidates.first?.reason == .deterministicID)
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func legacyInspectionRequiresCompleteCalendarReadsForNoMatchProof() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        try f.context.save()
+        let empty = try await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: f.flow(scope: [f.call])).get()
+        #expect(empty.noMatchWithinScope)
+        #expect(empty.searchedCalendarIDs == [f.email])
+        #expect(f.writes.isEmpty)
+
+        let denied = try Fixture()
+        denied.call.googleEventManagedByApp = false
+        denied.calendarList.append(["id": "unreadable@example.invalid", "accessRole": "freeBusyReader"])
+        denied.deniedEventCalendarID = "unreadable@example.invalid"
+        try denied.context.save()
+        let deniedResult = await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: denied.call, workflow: try denied.flow(scope: [denied.call]))
+        if case .success = deniedResult { Issue.record("A 403 cannot prove a Google event absent") }
+        #expect(denied.writes.isEmpty)
+
+        let paginated = try Fixture()
+        paginated.call.googleEventManagedByApp = false
+        paginated.inspectionNextPageToken = "another-page"
+        try paginated.context.save()
+        let paginatedResult = await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: paginated.call, workflow: try paginated.flow(scope: [paginated.call]))
+        if case .success = paginatedResult { Issue.record("A second page cannot prove a Google event absent") }
+        #expect(paginated.writes.isEmpty)
+
+        let paginatedCalendars = try Fixture()
+        paginatedCalendars.call.googleEventManagedByApp = false
+        paginatedCalendars.inspectionCalendarListNextPageToken = "more-calendars"
+        try paginatedCalendars.context.save()
+        let calendarListResult = await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: paginatedCalendars.call,
+            workflow: try paginatedCalendars.flow(scope: [paginatedCalendars.call]))
+        if case .success = calendarListResult { Issue.record("A second calendar page cannot prove an event absent") }
+        #expect(paginatedCalendars.writes.isEmpty)
+    }
+
+    @Test func legacyInspectionRefusesChangedJobRevision() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        try f.context.save()
+        f.beforeReply = { request in
+            guard request.url?.path.hasSuffix("/calendarList") == true else { return }
+            f.call.scheduledDate = f.call.scheduledDate.addingTimeInterval(15 * 60)
+            try f.context.save()
+        }
+
+        let result = await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: try f.flow(scope: [f.call]))
+        if case .success = result { Issue.record("A changed appointment cannot yield a scan result") }
+        #expect(f.writes.isEmpty)
+        #expect(f.call.googleEventID == nil)
+    }
+
+    private func linkReview(for f: Fixture, eventID: String = "legacy-marker-event") async throws
+        -> GoogleCalendarScheduleSync.UnlinkedEventLinkReview {
+        f.call.googleEventManagedByApp = false
+        f.remote[f.key(f.email, eventID)] = f.event(id: eventID)
+        try f.context.save()
+        let workflow = try f.flow(scope: [f.call])
+        let inspection = try await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: workflow).get()
+        return try #require(GoogleCalendarScheduleSync.linkReview(
+            call: f.call, workflow: workflow, inspection: inspection))
+    }
+
+    @Test func explicitlyLinkedLegacyEventSavesOnlyRouteAfterFreshGoogleRefetch() async throws {
+        let f = try Fixture()
+        let review = try await linkReview(for: f)
+        let originalDate = f.call.scheduledDate
+        let originalTitle = f.call.eventTitle
+        let outcome = try await GoogleCalendarScheduleSync.linkExistingEvent(review).get()
+
+        #expect(outcome.verifiedEvent?.id == "legacy-marker-event")
+        #expect(f.call.googleCalendarID == f.email)
+        #expect(f.call.googleEventID == "legacy-marker-event")
+        #expect(f.call.scheduledDate == originalDate)
+        #expect(f.call.eventTitle == originalTitle)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.call.googleCalendarPendingAt == nil)
+        #expect(f.writes.isEmpty)
+        #expect(f.requests.filter { $0.url?.path.hasSuffix("/legacy-marker-event") == true }.count >= 2)
+        let reopened = ModelContext(f.context.container)
+        let id = f.call.id
+        let saved = try #require(reopened.fetch(FetchDescriptor<ServiceCall>(
+            predicate: #Predicate { $0.id == id })).first)
+        #expect(saved.googleEventID == "legacy-marker-event")
+        #expect(!saved.googleEventManagedByApp)
+    }
+
+    @Test func legacyLinkNeverOffersSameTimeOrWrongMarkerEvent() async throws {
+        let f = try Fixture()
+        f.call.googleEventManagedByApp = false
+        f.remote[f.key(f.email, "same-time-event")] = f.event(id: "same-time-event", managed: false)
+        let deterministic = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+        var wrong = f.event(id: deterministic)
+        var properties = try #require(wrong["extendedProperties"] as? [String: [String: String]])
+        properties["private"]?["gunnaireServiceCallID"] = UUID().uuidString
+        wrong["extendedProperties"] = properties
+        f.remote[f.key(f.email, deterministic)] = wrong
+        try f.context.save()
+        let workflow = try f.flow(scope: [f.call])
+        let scan = try await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: workflow).get()
+        #expect(scan.candidates.count == 2)
+        #expect(scan.singleProvableCandidate == nil)
+        #expect(GoogleCalendarScheduleSync.linkReview(call: f.call, workflow: workflow,
+            inspection: scan) == nil)
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func legacyLinkRefusesDuplicateLocalEventID() async throws {
+        let f = try Fixture()
+        let review = try await linkReview(for: f)
+        let other = ServiceCall(googleCalendarID: f.email, googleEventID: review.candidate.eventID,
+            type: .repair, scheduledDate: f.call.scheduledDate, customer: f.customer)
+        f.context.insert(other)
+        try f.context.save()
+
+        let result = await GoogleCalendarScheduleSync.linkExistingEvent(review)
+        if case .success = result { Issue.record("A local duplicate cannot be linked") }
+        #expect(f.call.googleEventID == nil)
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func legacyLinkRefusesChangedJobAccountAndRemoteSchedule() async throws {
+        let changed = try Fixture()
+        let changedReview = try await linkReview(for: changed)
+        changed.call.scheduledDate = changed.call.scheduledDate.addingTimeInterval(60)
+        try changed.context.save()
+        if case .success = await GoogleCalendarScheduleSync.linkExistingEvent(changedReview) {
+            Issue.record("A changed job cannot be linked")
+        }
+        #expect(changed.call.googleEventID == nil)
+        #expect(changed.writes.isEmpty)
+
+        let account = try Fixture()
+        let accountReview = try await linkReview(for: account)
+        account.auth.signOut()
+        if case .success = await GoogleCalendarScheduleSync.linkExistingEvent(accountReview) {
+            Issue.record("A different Google account cannot be linked")
+        }
+        #expect(account.call.googleEventID == nil)
+        #expect(account.writes.isEmpty)
+
+        let workspace = try Fixture()
+        let workspaceReview = try await linkReview(for: workspace)
+        workspace.authorized = false
+        if case .success = await GoogleCalendarScheduleSync.linkExistingEvent(workspaceReview) {
+            Issue.record("Lost workspace authority cannot link an event")
+        }
+        #expect(workspace.call.googleEventID == nil)
+        #expect(workspace.writes.isEmpty)
+
+        let remote = try Fixture()
+        let remoteReview = try await linkReview(for: remote)
+        remote.remote[remote.key(remote.email, remoteReview.candidate.eventID)] = remote.event(
+            id: remoteReview.candidate.eventID, start: remote.call.scheduledDate.addingTimeInterval(30))
+        if case .success = await GoogleCalendarScheduleSync.linkExistingEvent(remoteReview) {
+            Issue.record("A remotely retimed event cannot be linked")
+        }
+        #expect(remote.call.googleEventID == nil)
+        #expect(remote.writes.isEmpty)
+    }
+
+    @Test func importNeverPromotesExistingUnmanagedLinkToAutomaticPublication() throws {
+        let f = try Fixture()
+        let placeholder = Customer(quickBooksID: CustomerDataMaintenance.unassignedCalendarCustomerMarker,
+            name: CustomerDataMaintenance.unassignedCalendarCustomerName)
+        f.context.insert(placeholder)
+        f.call.customer = placeholder
+        f.call.googleEventID = "legacy-marker-event"
+        f.call.googleEventManagedByApp = false
+        try f.context.save()
+        let event = try f.decoded(f.event(id: "legacy-marker-event"))
+        let summary = try GoogleCalendarScheduleSync.importEvents([(f.email, event)],
+            into: f.context, signedInEmail: f.email, primaryCalendarID: f.email)
+        #expect(summary.importedCount == 1)
+        #expect(f.call.googleEventID == "legacy-marker-event")
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(!GoogleCalendarScheduleSync.shouldAllowGoogleCalendarWrite(for: f.call))
+        #expect(f.writes.isEmpty)
+    }
+
+    private func unlinkedPublishReview(_ f: Fixture) async throws
+        -> GoogleCalendarScheduleSync.UnlinkedPublishReview {
+        f.call.googleEventManagedByApp = false
+        try f.context.save()
+        let workflow = try f.flow(scope: [f.call])
+        let inspection = try await GoogleCalendarScheduleSync.inspectUnlinkedCalendarJob(
+            call: f.call, workflow: workflow).get()
+        return try GoogleCalendarScheduleSync.prepareUnlinkedPublishReview(
+            call: f.call, inspection: inspection, workflow: workflow)
+    }
+
+    @Test func legacyPublishRequiresConfirmationAndFreshNoMatchScan() async throws {
+        let f = try Fixture()
+        let review = try await unlinkedPublishReview(f)
+        #expect(f.writes.isEmpty)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == nil)
+
+        let result = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(review)
+        #expect(try result.get().contains("Schedule confirmed in Google Calendar"))
+        let posts = f.writes.filter { $0.httpMethod == "POST" }
+        #expect(posts.count == 1)
+        #expect(posts.first?.url?.query?.contains("sendUpdates=all") == true)
+        let postedBody = try #require(posts.first?.httpBody)
+        let postedJSON = try #require(JSONSerialization.jsonObject(with: postedBody) as? [String: Any])
+        let reminders = try #require(postedJSON["reminders"] as? [String: Any])
+        #expect(reminders["useDefault"] as? Bool == false)
+        let overrides = try #require(reminders["overrides"] as? [[String: Any]])
+        #expect(overrides.count == 1)
+        #expect(overrides.first?["method"] as? String == "popup")
+        #expect(overrides.first?["minutes"] as? Int == 30)
+        #expect(f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == GoogleCalendarScheduleSync.eventID(for: f.call.id))
+        #expect(f.call.googleEventConfirmedAt != nil)
+        #expect(f.call.googleCalendarPendingAt == nil)
+        #expect(f.remote[f.key(f.email, GoogleCalendarScheduleSync.eventID(for: f.call.id))] != nil)
+    }
+
+    @Test func legacyPublishRefusesAProviderMatchFoundAfterConfirmation() async throws {
+        let f = try Fixture()
+        let review = try await unlinkedPublishReview(f)
+        f.remote[f.key(f.email, "old-google-chosen-id")] =
+            f.event(id: "old-google-chosen-id", managed: false)
+
+        let result = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(review)
+        if case .success = result { Issue.record("A newly discovered provider event must stop creation") }
+        #expect(f.writes.isEmpty)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == nil)
+    }
+
+    @Test func legacyPublishRefusesAnEditedAppointmentOrIncompleteProviderRead() async throws {
+        let edited = try Fixture()
+        let editedReview = try await unlinkedPublishReview(edited)
+        edited.call.scheduledDate = edited.call.scheduledDate.addingTimeInterval(15 * 60)
+        try edited.context.save()
+        let changed = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(editedReview)
+        if case .success = changed { Issue.record("A changed appointment must stop creation") }
+        #expect(edited.writes.isEmpty)
+
+        let denied = try Fixture()
+        let deniedReview = try await unlinkedPublishReview(denied)
+        denied.calendarList.append(["id": "unreadable@example.invalid", "accessRole": "freeBusyReader"])
+        denied.deniedEventCalendarID = "unreadable@example.invalid"
+        let unreadable = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(deniedReview)
+        if case .success = unreadable { Issue.record("An inaccessible calendar must stop creation") }
+        #expect(denied.writes.isEmpty)
+        #expect(!denied.call.googleEventManagedByApp)
+    }
+
+    @Test(arguments: [401, 403])
+    func legacyPublishRestoresUnmanagedStatusAfterExplicitGoogleDenial(status: Int) async throws {
+        let f = try Fixture()
+        let review = try await unlinkedPublishReview(f)
+        f.rejectedCreateStatus = status
+
+        let denied = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(review)
+        if case .success = denied { Issue.record("An HTTP denial must not be presented as publication") }
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == nil)
+        #expect(f.call.googleCalendarPendingAt == nil)
+        #expect(f.remote.isEmpty)
+    }
+
+    @Test func legacyPublishKeepsReservedIdentityAfterLostProviderReply() async throws {
+        let f = try Fixture()
+        let review = try await unlinkedPublishReview(f)
+        f.afterWrite = { request in
+            guard request.httpMethod == "POST" else { return }
+            throw URLError(.timedOut)
+        }
+
+        let uncertain = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(review)
+        if case .success = uncertain { Issue.record("A lost provider reply must not claim confirmation") }
+        let id = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == id)
+        #expect(f.call.googleCalendarPendingAt != nil)
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.remote[f.key(f.email, id)] != nil)
+        #expect(GoogleCalendarScheduleSync.hasUnconfirmedLegacyCreateReservation(f.call))
+
+        f.afterWrite = nil
+        let recovered = try await GoogleCalendarScheduleSync.checkReservedLegacyPublication(
+            call: f.call, workflow: f.flow(scope: [f.call])).get()
+        #expect(recovered.contains("Schedule confirmed in Google Calendar"))
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        #expect(f.call.googleEventID == id)
+        #expect(f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventConfirmedAt != nil)
+    }
+
+    @Test func legacyPublishNeverAutomaticallyRetriesAnUnreceivedCreate() async throws {
+        let f = try Fixture()
+        let review = try await unlinkedPublishReview(f)
+        f.beforeReply = { request in
+            guard request.httpMethod == "POST" else { return }
+            throw URLError(.timedOut)
+        }
+
+        let uncertain = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(review)
+        if case .success = uncertain { Issue.record("A timed-out create is not confirmation") }
+        let id = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == id)
+        #expect(f.call.googleCalendarPendingAt != nil)
+        #expect(f.remote.isEmpty)
+        #expect(GoogleCalendarScheduleSync.hasUnconfirmedLegacyCreateReservation(f.call))
+
+        f.beforeReply = nil
+        let recovery = try await GoogleCalendarScheduleSync.checkReservedLegacyPublication(
+            call: f.call, workflow: f.flow(scope: [f.call])).get()
+        #expect(recovery.contains("reserved Google event ID was not found"))
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        let automatic = try await f.publish()
+        if case .success = automatic { Issue.record("Automatic recovery may not recreate a missing reservation") }
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        let callID = f.call.id
+        let persisted = try #require(ModelContext(f.context.container).fetch(
+            FetchDescriptor<ServiceCall>(predicate: #Predicate { $0.id == callID })).first)
+        #expect(!persisted.googleEventManagedByApp)
+        #expect(persisted.googleEventID == id)
+    }
+
+    @Test func legacyPublishRetainsReservationOnCreateConflict() async throws {
+        let f = try Fixture()
+        let review = try await unlinkedPublishReview(f)
+        f.beforeReply = { request in
+            guard request.httpMethod == "POST" else { return }
+            let id = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+            f.remote[f.key(f.email, id)] = f.event(id: id)
+        }
+
+        let conflict = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(review)
+        if case .success = conflict { Issue.record("A 409 needs a fresh exact-ID inspection") }
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == GoogleCalendarScheduleSync.eventID(for: f.call.id))
+        #expect(f.call.googleCalendarPendingAt != nil)
+    }
+
+    @Test func legacyReservationCannotAdoptAConflictingUnownedGoogleEvent() async throws {
+        let f = try Fixture()
+        let review = try await unlinkedPublishReview(f)
+        f.beforeReply = { request in
+            guard request.httpMethod == "POST" else { return }
+            let id = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+            f.remote[f.key(f.email, id)] = f.event(id: id, managed: false)
+        }
+
+        let conflict = await GoogleCalendarScheduleSync.publishUnlinkedCalendarJob(review)
+        if case .success = conflict { Issue.record("A conflicting ID is not an app-owned event") }
+        f.beforeReply = nil
+        let recovery = await GoogleCalendarScheduleSync.checkReservedLegacyPublication(
+            call: f.call, workflow: try f.flow(scope: [f.call]))
+        if case .success = recovery { Issue.record("An unowned event cannot be linked after a 409") }
+        let automatic = try await f.publish()
+        if case .success = automatic { Issue.record("An unowned event cannot be adopted after a 409") }
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        #expect(f.writes.filter { $0.httpMethod == "PATCH" }.isEmpty)
+        #expect(!f.call.googleEventManagedByApp)
+        #expect(f.call.googleEventID == GoogleCalendarScheduleSync.eventID(for: f.call.id))
     }
 
     @Test func immediateExportReportsMissingSavedCallBeforeProviderAccess() throws {
@@ -888,6 +1571,68 @@ struct GoogleCalendarWorkflowTests {
         #expect(f.call.notes == "Saved field observations")
         #expect(f.customer.address == "Local service address")
         #expect(f.requests.allSatisfy { !$0.url!.path.contains("/primary/") })
+        #expect(f.requests.contains { $0.httpMethod == "GET" &&
+            $0.url?.path.hasSuffix("/calendars/\(f.email)/events/\(id)") == true })
+        let reminders = try #require(f.remote[f.key(f.email, id)]?["reminders"] as? [String: Any])
+        #expect(reminders["useDefault"] as? Bool == false)
+        let overrides = try #require(reminders["overrides"] as? [[String: Any]])
+        #expect(overrides.contains { $0["method"] as? String == "popup" && $0["minutes"] as? Int == 30 })
+    }
+
+    @Test func acceptedCreateWithoutExactReadbackRetainsReservationAndNeverPostsAgain() async throws {
+        let f = try Fixture()
+        f.createdEventReadbackStatus = 404
+        let result = try await f.publish()
+        failed(result)
+        if case .failure(let error) = result {
+            #expect(error as? GoogleCalendarWorkflowError == .unconfirmedReadback)
+        }
+        let reserved = try #require(f.call.googleEventID)
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.call.googleCalendarPendingAt != nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        f.createdEventReadbackStatus = nil
+        _ = try await f.publish().get()
+        #expect(f.call.googleEventID == reserved)
+        #expect(f.call.googleEventConfirmedAt != nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+    }
+
+    @Test func deniedReadbackAfterAcceptedCreateCannotReleaseReservedIdentity() async throws {
+        let f = try Fixture()
+        f.createdEventReadbackStatus = 403
+        failed(try await f.publish())
+        let reserved = try #require(f.call.googleEventID)
+        #expect(f.call.googleCalendarID == f.email)
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        f.createdEventReadbackStatus = nil
+        _ = try await f.publish().get()
+        #expect(f.call.googleEventID == reserved)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+    }
+
+    @Test func strippedPopupCannotBeReportedAsConfirmedDelivery() async throws {
+        let f = try Fixture()
+        let id = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+        f.afterWrite = { request in
+            if request.httpMethod == "POST" {
+                f.remote[f.key(f.email, id)]?["reminders"] =
+                    ["useDefault": false, "overrides": []] as [String: Any]
+            }
+        }
+        let result = try await f.publish()
+        failed(result)
+        if case .failure(let error) = result {
+            #expect(error.localizedDescription.contains("30-minute popup"))
+        }
+        #expect(f.call.googleEventID == id)
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.call.googleCalendarPendingAt != nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        f.afterWrite = nil
+        failed(try await f.publish())
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
     }
 
     @Test func lostCreateResponseRecoversOriginalEventWithoutAnotherPost() async throws {
@@ -1168,10 +1913,118 @@ struct GoogleCalendarWorkflowTests {
         #expect(f.writes.count == 1, "A later sync must reconcile, not create twice.")
     }
 
+    @Test func repairedEventNeedsExactReadbackBeforeOldConfirmationCanReturn() async throws {
+        let f = try Fixture(linked: true)
+        f.remote.removeValue(forKey: f.key(f.email, "fixture-event"))
+        let review = try #require(try await GoogleCalendarScheduleSync.checkMissingEvent(
+            call: f.call, workflow: f.flow()).get())
+        f.createdEventReadbackStatus = 404
+        failed(await GoogleCalendarScheduleSync.repairMissingEvent(review))
+        #expect(f.call.googleEventID == "fixture-event")
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.call.googleCalendarPendingAt != nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        f.createdEventReadbackStatus = nil
+        _ = try await f.publish().get()
+        #expect(f.call.googleEventConfirmedAt != nil)
+        #expect(f.call.googleCalendarPendingAt == nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+    }
+
+    @Test func repairedLegacyIDWithoutPopupCannotBeConfirmedByLaterSync() async throws {
+        let f = try Fixture(linked: true)
+        f.remote.removeValue(forKey: f.key(f.email, "fixture-event"))
+        let review = try #require(try await GoogleCalendarScheduleSync.checkMissingEvent(
+            call: f.call, workflow: f.flow()).get())
+        f.afterWrite = { request in
+            if request.httpMethod == "POST" {
+                f.remote[f.key(f.email, "fixture-event")]?["reminders"] =
+                    ["useDefault": false, "overrides": []] as [String: Any]
+            }
+        }
+        failed(await GoogleCalendarScheduleSync.repairMissingEvent(review))
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.call.googleCalendarPendingAt != nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        f.afterWrite = nil
+        failed(try await f.publish())
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+
+        let proof = try #require(f.call.googleCalendarPendingAt)
+        #expect(proof == Date(timeIntervalSince1970: 946_684_800))
+        GoogleCalendarScheduleSync.markCalendarCallLocallyEdited(f.call)
+        #expect(f.call.googleCalendarPendingAt == proof)
+        f.call.notes = "An edited saved appointment"
+        try ServiceCallCalendarOutbox.save(f.call) { try f.context.save() }
+        #expect(f.call.googleCalendarPendingAt == proof)
+        let resumedContext = ModelContext(f.context.container)
+        let callID = f.call.id
+        let resumed = try #require(resumedContext.fetch(FetchDescriptor<ServiceCall>(
+            predicate: #Predicate { $0.id == callID })).first)
+        #expect(resumed.googleCalendarPendingAt == proof)
+        let workflow = try GoogleCalendarWorkflow(auth: f.auth, context: resumedContext,
+            signedInEmail: f.email, validateAccess: {})
+        let automatic = await workflow.run {
+            let outcome = try await GoogleCalendarScheduleSync.publishPending(workflow: $0)
+            return String(outcome.published)
+        }
+        switch automatic {
+        case .success:
+            Issue.record("Automatic retry confirmed a replacement without its popup reminder.")
+        case .failure(let error):
+            if let workflowError = error as? GoogleCalendarWorkflowError,
+               case .alertReview(let message) = workflowError {
+                #expect(message.contains("30-minute popup"))
+            } else {
+                Issue.record("Automatic retry failed for a reason other than the missing popup: \(error)")
+            }
+        }
+        #expect(resumed.googleEventConfirmedAt == nil)
+        #expect(resumed.googleCalendarPendingAt == proof)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] = ["useDefault": false,
+            "overrides": [["method": "popup", "minutes": 30]]] as [String: Any]
+        let recovered = try GoogleCalendarWorkflow(auth: f.auth, context: resumedContext,
+            signedInEmail: f.email, validateAccess: {})
+        let published = try await recovered.run {
+            let outcome = try await GoogleCalendarScheduleSync.publishPending(workflow: $0)
+            return String(outcome.published)
+        }.get()
+        #expect(published == "1")
+        #expect(resumed.googleEventConfirmedAt != nil)
+        #expect(resumed.googleCalendarPendingAt == nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+    }
+
+    @Test func laterDeliberateReminderOptOutDoesNotReopenCompletedRepairProof() async throws {
+        let f = try Fixture(linked: true)
+        f.remote.removeValue(forKey: f.key(f.email, "fixture-event"))
+        let review = try #require(try await GoogleCalendarScheduleSync.checkMissingEvent(
+            call: f.call, workflow: f.flow()).get())
+        _ = try await GoogleCalendarScheduleSync.repairMissingEvent(review).get()
+        #expect(f.call.googleEventConfirmedAt != nil)
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] =
+            ["useDefault": false, "overrides": []] as [String: Any]
+        GoogleCalendarScheduleSync.markCalendarCallLocallyEdited(f.call)
+        f.call.googleCalendarPendingAt = Date().addingTimeInterval(1)
+        try f.context.save()
+        _ = try await f.publish().get()
+        #expect(f.call.googleEventConfirmedAt != nil)
+        #expect(f.call.googleCalendarPendingAt == nil)
+        #expect(f.writes.filter { $0.httpMethod == "POST" }.count == 1)
+        let event = try #require(f.remote[f.key(f.email, "fixture-event")])
+        let reminders = try #require(event["reminders"] as? [String: Any])
+        #expect((reminders["overrides"] as? [[String: Any]])?.isEmpty == true)
+    }
+
     @Test func verifiedProviderLinkOpensOnlyTheUnchangedOriginalGoogleEvent() async throws {
         let f = try Fixture(linked: true)
         let url = "https://www.google.com/calendar/event?eid=verified-fixture"
         f.remote[f.key(f.email, "fixture-event")]?["htmlLink"] = url
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] = [
+            "useDefault": false, "overrides": [["method": "popup", "minutes": 30]]
+        ]
         let session = CompanyWorkspaceSession(backendOrigin: "https://backend.example.invalid",
             email: f.email, tokenFingerprint: "fixture", expiresAt: .distantFuture)
         let stamp = CompanyWorkspaceOperationStamp(generation: UUID(), session: session)
@@ -1181,6 +2034,7 @@ struct GoogleCalendarWorkflowTests {
         let check = try await GoogleCalendarScheduleSync.checkGoogleLink(
             call: f.call, workflow: f.flow(), workspaceStamp: stamp).get()
         #expect(check.missingEventReview == nil)
+        #expect(check.alertGuidance == nil)
         let link = try #require(check.verifiedLink)
         #expect(link.url.absoluteString == url)
         #expect(link.matches(call: f.call, connectedEmail: f.email, workspaceStamp: stamp))
@@ -1190,6 +2044,131 @@ struct GoogleCalendarWorkflowTests {
         #expect(!link.matches(call: f.call, connectedEmail: f.email, workspaceStamp: changedWorkspace))
         f.call.scheduledDate.addTimeInterval(60)
         #expect(!link.matches(call: f.call, connectedEmail: f.email, workspaceStamp: stamp))
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func exactLinkedEventReportsExplicitReminderOptOutWithoutChangingGoogle() async throws {
+        let f = try Fixture(linked: true)
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] =
+            ["useDefault": false, "overrides": []] as [String: Any]
+
+        let check = try await GoogleCalendarScheduleSync.checkGoogleLink(
+            call: f.call, workflow: f.flow()).get()
+
+        #expect(check.missingEventReview == nil)
+        #expect(check.alertGuidance?.contains("reminders are turned off") == true)
+        #expect(check.alertGuidance?.contains("alert is not confirmed") == true)
+        #expect(check.alertGuidance?.contains("Google Calendar") == true)
+        let published = try await f.publish().get()
+        #expect(published.contains("alert is not confirmed"))
+        #expect(f.call.googleEventConfirmedAt != nil)
+        #expect(f.writes.isEmpty)
+        #expect(f.remote[f.key(f.email, "fixture-event")]?["reminders"] as? [String: Any] != nil)
+    }
+
+    @Test func linkedCalendarDefaultDoesNotMasqueradeAsAConfirmedPopup() async throws {
+        let f = try Fixture(linked: true)
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] = ["useDefault": true] as [String: Any]
+
+        let checked = try await GoogleCalendarScheduleSync.checkGoogleLink(
+            call: f.call, workflow: f.flow()).get()
+        #expect(checked.missingEventReview == nil)
+        #expect(checked.alertGuidance?.contains("30-minute popup alert is not confirmed") == true)
+
+        let published = try await f.publish().get()
+        #expect(published.contains("30-minute popup alert is not confirmed"))
+        #expect(f.call.googleEventConfirmedAt != nil)
+        let synchronized = try await (try f.flow()).run {
+            try await GoogleCalendarScheduleSync.synchronize(workflow: $0,
+                verifyConfirmedCalls: [f.call])
+        }.get()
+        #expect(synchronized.contains("30-minute popup alert is not confirmed"))
+        #expect(f.writes.isEmpty)
+        let unchanged = try #require(f.remote[f.key(f.email, "fixture-event")]?["reminders"] as? [String: Any])
+        #expect(unchanged["useDefault"] as? Bool == true)
+    }
+
+    @Test func pendingLinkedReminderOptOutSurfacesInSyncWithoutOverwritingGoogle() async throws {
+        let f = try Fixture(linked: true)
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] = [
+            "useDefault": false, "overrides": []
+        ] as [String: Any]
+        GoogleCalendarScheduleSync.markCalendarCallLocallyEdited(f.call)
+        try f.context.save()
+
+        let synchronized = try await (try f.flow()).run {
+            try await GoogleCalendarScheduleSync.synchronize(workflow: $0)
+        }.get()
+        #expect(synchronized.contains("alert is not confirmed"))
+        #expect(f.call.googleEventConfirmedAt != nil)
+        #expect(f.writes.isEmpty)
+        let unchanged = try #require(f.remote[f.key(f.email, "fixture-event")]?["reminders"] as? [String: Any])
+        #expect((unchanged["overrides"] as? [[String: Any]])?.isEmpty == true)
+    }
+
+    @Test func allDayGoogleEventWithTimedAppointmentNeedsSpecificReview() async throws {
+        let f = try Fixture(linked: true)
+        f.remote[f.key(f.email, "fixture-event")]?["htmlLink"] =
+            "https://www.google.com/calendar/event?eid=all-day"
+        f.remote[f.key(f.email, "fixture-event")]?["start"] = ["date": "2027-01-15"]
+        f.remote[f.key(f.email, "fixture-event")]?["end"] = ["date": "2027-01-16"]
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] =
+            ["useDefault": false, "overrides": []] as [String: Any]
+
+        let result = await GoogleCalendarScheduleSync.checkGoogleLink(
+            call: f.call, workflow: try f.flow())
+        switch result {
+        case .success:
+            Issue.record("An all-day remote event must not verify a different timed appointment.")
+        case .failure(let error):
+            #expect(error.localizedDescription.contains("all-day event"))
+            #expect(error.localizedDescription.contains("reminders are turned off"))
+        }
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func importedLinkedEventCanReportReminderOptOutReadOnly() async throws {
+        let f = try Fixture(linked: true)
+        f.call.googleEventManagedByApp = false
+        try f.context.save()
+        f.remote[f.key(f.email, "fixture-event")] = f.event(id: "fixture-event", managed: false)
+        f.remote[f.key(f.email, "fixture-event")]?["reminders"] =
+            ["useDefault": false, "overrides": []] as [String: Any]
+
+        let check = try await GoogleCalendarScheduleSync.checkGoogleLink(
+            call: f.call, workflow: f.flow()).get()
+
+        #expect(check.missingEventReview == nil)
+        #expect(check.alertGuidance?.contains("reminders are turned off") == true)
+        #expect(f.call.googleEventManagedByApp == false)
+        #expect(f.writes.isEmpty)
+    }
+
+    @Test func importedAllDayEventDoesNotHideStructuredArrivalWindowOrReminderOptOut() async throws {
+        let f = try Fixture(linked: true)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let start = try #require(formatter.date(from: "2027-01-15"))
+        f.call.googleEventManagedByApp = false
+        f.call.scheduledDate = start
+        f.call.duration = 86_400
+        f.call.promisedArrivalWindowStart = start.addingTimeInterval(10 * 3600)
+        f.call.promisedArrivalWindowEnd = start.addingTimeInterval(11 * 3600)
+        try f.context.save()
+        var event = f.event(id: "fixture-event", managed: false)
+        event["start"] = ["date": "2027-01-15"]
+        event["end"] = ["date": "2027-01-16"]
+        event["reminders"] = ["useDefault": false, "overrides": []] as [String: Any]
+        f.remote[f.key(f.email, "fixture-event")] = event
+
+        let check = try await GoogleCalendarScheduleSync.checkGoogleLink(
+            call: f.call, workflow: f.flow()).get()
+
+        #expect(check.alertGuidance?.contains("all-day event") == true)
+        #expect(check.alertGuidance?.contains("arrival window") == true)
+        #expect(check.alertGuidance?.contains("reminders are turned off") == true)
+        #expect(f.call.googleEventManagedByApp == false)
         #expect(f.writes.isEmpty)
     }
 
@@ -1286,12 +2265,47 @@ struct GoogleCalendarWorkflowTests {
             call: raced.call, workflow: raced.flow()).get())
         raced.beforeReply = { request in
             if request.httpMethod == "POST" {
-                raced.remote[raced.key(raced.email, "fixture-event")] = raced.event(id: "fixture-event")
+                var event = raced.event(id: "fixture-event")
+                event["reminders"] = ["useDefault": false,
+                    "overrides": [["method": "popup", "minutes": 30]]] as [String: Any]
+                raced.remote[raced.key(raced.email, "fixture-event")] = event
             }
         }
         _ = try await GoogleCalendarScheduleSync.repairMissingEvent(review).get()
-        #expect(raced.writes.count == 1)
+        #expect(raced.writes.map(\.httpMethod) == ["POST"])
         #expect(raced.call.googleEventID == "fixture-event")
+
+        let noPopup = try Fixture(linked: true)
+        noPopup.remote.removeValue(forKey: noPopup.key(noPopup.email, "fixture-event"))
+        let noPopupReview = try #require(try await GoogleCalendarScheduleSync.checkMissingEvent(
+            call: noPopup.call, workflow: noPopup.flow()).get())
+        noPopup.beforeReply = { request in
+            if request.httpMethod == "POST" {
+                noPopup.remote[noPopup.key(noPopup.email, "fixture-event")] =
+                    noPopup.event(id: "fixture-event")
+            }
+        }
+        failed(await GoogleCalendarScheduleSync.repairMissingEvent(noPopupReview))
+        #expect(noPopup.call.googleEventConfirmedAt == nil)
+        #expect(noPopup.call.googleCalendarPendingAt != nil)
+        #expect(noPopup.writes.filter { $0.httpMethod == "POST" }.count == 1)
+
+        let collision = try Fixture(linked: true)
+        collision.remote.removeValue(forKey: collision.key(collision.email, "fixture-event"))
+        let collisionReview = try #require(try await GoogleCalendarScheduleSync.checkMissingEvent(
+            call: collision.call, workflow: collision.flow()).get())
+        collision.beforeReply = { request in
+            if request.httpMethod == "POST" {
+                var event = collision.event(id: "fixture-event", managed: false)
+                event["reminders"] = ["useDefault": false,
+                    "overrides": [["method": "popup", "minutes": 30]]] as [String: Any]
+                collision.remote[collision.key(collision.email, "fixture-event")] = event
+            }
+        }
+        failed(await GoogleCalendarScheduleSync.repairMissingEvent(collisionReview))
+        #expect(collision.call.googleEventConfirmedAt == nil)
+        #expect(collision.call.googleCalendarPendingAt != nil)
+        #expect(collision.writes.filter { $0.httpMethod == "POST" }.count == 1)
 
         let lost = try Fixture(linked: true)
         lost.remote.removeValue(forKey: lost.key(lost.email, "fixture-event"))
@@ -1390,6 +2404,45 @@ struct GoogleCalendarWorkflowTests {
         #expect(f.auth.accessToken == nil)
     }
 
+    @Test func expiredBackgroundRefreshCannotWriteAfterCalendarCallbackRead() async throws {
+        let f = try Fixture(linked: true)
+        f.call.scheduledDate = f.call.scheduledDate.addingTimeInterval(3600)
+        f.call.googleCalendarPendingAt = Date()
+        try f.context.save()
+        var expired = false
+        let workflow = try f.flow()
+        GoogleCalendarScheduleSync.installBackgroundExpirationFence(on: workflow) { expired }
+        f.beforeReply = { request in
+            if request.httpMethod == "GET", request.url?.path.hasSuffix("fixture-event") == true {
+                expired = true
+            }
+        }
+        failed(await workflow.run { try await GoogleCalendarScheduleSync.publish(call: f.call, workflow: $0) })
+        #expect(f.writes.isEmpty)
+        #expect(f.call.googleCalendarPendingAt != nil)
+    }
+
+    @Test func expiredBackgroundRefreshRetainsExactReservationDuringSuspendedCreate() async throws {
+        let f = try Fixture()
+        var expired = false
+        let workflow = try f.flow()
+        GoogleCalendarScheduleSync.installBackgroundExpirationFence(on: workflow) { expired }
+        f.beforeReply = { request in
+            guard request.httpMethod == "POST" else { return }
+            // The request has left the app; iOS can expire the refresh while
+            // the transport waits for a response it cannot safely recall.
+            expired = true
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        failed(await workflow.run { try await GoogleCalendarScheduleSync.publish(call: f.call, workflow: $0) })
+        let reservedID = GoogleCalendarScheduleSync.eventID(for: f.call.id)
+        #expect(f.call.googleEventID == reservedID)
+        #expect(f.call.googleCalendarPendingAt != nil)
+        #expect(f.call.googleEventConfirmedAt == nil)
+        #expect(f.writes.map(\.httpMethod) == ["POST"])
+        #expect(f.remote[f.key(f.email, reservedID)] != nil)
+    }
+
     @Test func localEditDuringReadIsPreservedWithoutPublishingStaleValues() async throws {
         let f = try Fixture()
         f.beforeReply = { _ in f.call.notes = "New technician findings during sync" }
@@ -1460,6 +2513,27 @@ struct GoogleCalendarWorkflowTests {
         f.call.googleCalendarID = "riley@example.invalid"
         #expect(GoogleCalendarScheduleSync.calendarRouteLabel(for: f.call, connectedEmail: f.email) ==
                 "Google calendar: Riley (riley@example.invalid)")
+    }
+
+    @Test func pendingAppManagedJobShowsSavedCalendarWithoutClaimingPublication() throws {
+        let f = try Fixture()
+        f.call.status = .scheduled
+        f.call.googleCalendarPendingAt = Date()
+        #expect(ScheduleGoogleLinkStatus.selectedPendingRouteLabel(f.call) ==
+                "Selected Google calendar: Primary (pending)")
+
+        f.call.googleCalendarID = "dispatch@group.calendar.google.com"
+        #expect(ScheduleGoogleLinkStatus.selectedPendingRouteLabel(f.call) ==
+                "Selected Google calendar: dispatch@group.calendar.google.com (pending)")
+
+        f.call.googleEventManagedByApp = false
+        #expect(ScheduleGoogleLinkStatus.selectedPendingRouteLabel(f.call) == nil)
+        f.call.googleEventManagedByApp = true
+        f.call.googleCalendarPendingAt = nil
+        #expect(ScheduleGoogleLinkStatus.selectedPendingRouteLabel(f.call) == nil)
+        f.call.googleCalendarPendingAt = Date()
+        f.call.googleEventID = "confirmed-event"
+        #expect(ScheduleGoogleLinkStatus.selectedPendingRouteLabel(f.call) == nil)
     }
 
     /// The schedule's immediate send failed on-device with "The appointment or

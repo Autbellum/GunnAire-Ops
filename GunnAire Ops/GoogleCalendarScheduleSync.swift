@@ -20,6 +20,17 @@ enum GoogleCalendarScheduleSync {
         let nextOffset: Int
     }
 
+    struct BackgroundCandidatePage {
+        let calls: [ServiceCall]
+        let offset: Int
+        let nextOffset: Int
+
+        func nextOffset(afterInspecting index: Int) -> Int {
+            guard calls.indices.contains(index) else { return nextOffset }
+            return index + 1 < calls.count ? offset + index + 1 : nextOffset
+        }
+    }
+
     private final class VerifiedLinkEvidence {
         var notFoundIDs: [UUID: String] = [:]
     }
@@ -92,9 +103,10 @@ enum GoogleCalendarScheduleSync {
     struct GoogleLinkCheck {
         let missingEventReview: MissingEventReview?
         let verifiedLink: VerifiedGoogleEventLink?
+        let alertGuidance: String?
     }
 
-    private struct LinkRevision: Equatable {
+    fileprivate struct LinkRevision: Equatable {
         let id: UUID
         let calendarID: String?
         let eventID: String?
@@ -142,6 +154,9 @@ enum GoogleCalendarScheduleSync {
     private static let locallyEditedCalendarCallIDsStorageKey = "GunnAireLocallyEditedGoogleCalendarCallIDs"
     private static let staffInvitationReviewStorageKey = "GunnAireGoogleCalendarStaffInvitationReview"
     private static let writeBackCalendarCallIDsStorageKey = "GunnAireGoogleCalendarWriteBackCallIDs"
+    // The existing CloudKit-synced outbox date carries the unresolved repair
+    // proof across app relaunches and devices without a Production schema change.
+    private static let replacementPopupProofPendingAt = Date(timeIntervalSince1970: 946_684_800)
     private static var retryTask: Task<Void, Never>?
     private static let retryDelays: [Duration] = [.seconds(30), .seconds(120), .seconds(600)]
 
@@ -182,11 +197,20 @@ enum GoogleCalendarScheduleSync {
         // Confirmation describes the exact local appointment and staff delivery.
         // A later edit must remain pending even if device-local defaults vanish.
         call.googleEventConfirmedAt = nil
-        call.googleCalendarPendingAt = Date()
+        call.googleCalendarPendingAt = pendingDateAfterLocalEdit(call)
         clearStaffInvitationReview(for: call)
         var callIDs = Set(UserDefaults.standard.stringArray(forKey: locallyEditedCalendarCallIDsStorageKey) ?? [])
         callIDs.insert(call.id.uuidString)
         UserDefaults.standard.set(Array(callIDs), forKey: locallyEditedCalendarCallIDsStorageKey)
+    }
+
+    static func pendingDateAfterLocalEdit(_ call: ServiceCall) -> Date {
+        call.googleCalendarPendingAt == replacementPopupProofPendingAt
+            ? replacementPopupProofPendingAt : Date()
+    }
+
+    private static func replacementPopupProofRequired(_ call: ServiceCall) -> Bool {
+        call.googleCalendarPendingAt == replacementPopupProofPendingAt
     }
 
     /// An event was confirmed on its original Google route, but its staff
@@ -347,6 +371,13 @@ enum GoogleCalendarScheduleSync {
         }
     }
 
+    /// A failed full recovery may have left a durable saved appointment in the
+    /// outbox. Use the existing bounded publish-only retry without importing.
+    static func retryPendingAfterAutomaticFailure(auth: GoogleAuthManager, modelContext: ModelContext,
+                                                  signedInEmail: String?) {
+        scheduleRetry(auth: auth, modelContext: modelContext, signedInEmail: signedInEmail, attempt: 0)
+    }
+
     /// The Schedule entry and retry timer need only know whether a durable
     /// outbound candidate exists. Decode at most one row here; the publication
     /// pass applies the exact eligibility and provider checks.
@@ -374,7 +405,12 @@ enum GoogleCalendarScheduleSync {
         var review: MissingEventReview?
         var verifiedRemote: GoogleCalendarEvent?
         let result = await workflow.run { current in
-            let (calendar, id, remote) = try await inspectStoredEvent(call: call, workflow: current)
+            let (calendar, id, remote): (GoogleCalendar, String, GoogleCalendarEvent?)
+            if call.googleEventManagedByApp {
+                (calendar, id, remote) = try await inspectStoredEvent(call: call, workflow: current)
+            } else {
+                (calendar, id, remote) = try await inspectExternalStoredEvent(call: call, workflow: current)
+            }
             if remote == nil {
                 guard let accountEmail = current.auth.signedInEmail,
                       !accountEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -396,13 +432,550 @@ enum GoogleCalendarScheduleSync {
                     VerifiedGoogleEventLink(remote: $0, call: call,
                         connectedEmail: workflow.auth.signedInEmail,
                         workspaceStamp: workspaceStamp)
-                })
+                }, alertGuidance: verifiedRemote.flatMap { alertGuidance(for: $0, call: call) })
         }
+    }
+
+    /// A saved imported route can be inspected without adopting the event or
+    /// granting publication authority. A missing or changed route is review-only.
+    private static func inspectExternalStoredEvent(call: ServiceCall, workflow: GoogleCalendarWorkflow)
+        async throws -> (GoogleCalendar, String, GoogleCalendarEvent?) {
+        try requireCall(call, workflow: workflow)
+        guard !call.googleEventManagedByApp,
+              call.status == .scheduled || call.status == .inProgress,
+              let id = normalizedOptional(call.googleEventID),
+              GoogleAuthManager.calendarPathComponent(id) != nil else {
+            throw GoogleCalendarWorkflowError.needsReview
+        }
+        let list = try await calendars(workflow: workflow)
+        guard list.count <= 25 else { throw GoogleCalendarWorkflowError.needsReview }
+        let calendar = try canonicalCalendar(call.googleCalendarID, in: list, email: workflow.signedInEmail)
+        var descriptor = FetchDescriptor<ServiceCall>(predicate: #Predicate { $0.googleEventID == id })
+        descriptor.fetchLimit = 2
+        let linked = try workflow.context.fetch(descriptor)
+        guard linked.count == 1, linked.first === call else { throw GoogleCalendarWorkflowError.identity }
+        let remote: GoogleCalendarEvent
+        do {
+            remote = try await workflow.receive {
+                workflow.auth.fetchCalendarEvent(calendarID: calendar.id, eventID: id,
+                    operation: workflow.operation, completion: $0)
+            }
+        } catch GoogleAuthError.http(statusCode: 404) {
+            throw GoogleCalendarWorkflowError.alertReview(
+                "The saved Google event was not found on its original calendar. Review that calendar; no replacement was created.")
+        }
+        try requireCall(call, workflow: workflow)
+        guard remote.id == id, remote.status != "cancelled" else {
+            throw GoogleCalendarWorkflowError.needsReview
+        }
+        guard remoteEventMatchesExactSchedule(call: call, remoteEvent: remote) else {
+            throw GoogleCalendarWorkflowError.alertReview(scheduleMismatchGuidance(for: remote, call: call))
+        }
+        return (calendar, id, remote)
+    }
+
+    private static func alertGuidance(for remote: GoogleCalendarEvent, call: ServiceCall) -> String? {
+        var warnings: [String] = []
+        if remote.start.date != nil || remote.end.date != nil {
+            let localHasSpecificTime = call.promisedArrivalWindow != nil ||
+                !remoteEventMatchesExactSchedule(call: call, remoteEvent: remote)
+            warnings.append(localHasSpecificTime
+                ? "Google lists this as an all-day event, but GunnAire has a specific appointment time or arrival window. A time in notes does not make the Google event timed; review it in Google Calendar."
+                : "Google lists this as an all-day event. A time in notes does not make it a timed appointment; review the event time in Google Calendar.")
+        }
+        if let warning = appointmentAlertGuidance(for: remote) { warnings.append(warning) }
+        return warnings.isEmpty ? nil : warnings.joined(separator: " ")
+    }
+
+    private static func appointmentAlertGuidance(for event: GoogleCalendarEvent) -> String? {
+        guard !hasExplicitAppointmentPopup(event) else { return nil }
+        if event.reminders?.useDefault == false && event.reminders?.overrides?.isEmpty != false {
+            return "Google event reminders are turned off. The 30-minute popup alert is not confirmed. Turn one on in Google Calendar if you want an event alert."
+        }
+        return "The Google event is linked, but its 30-minute popup alert is not confirmed. Check this event's reminders and calendar defaults in Google Calendar."
+    }
+
+    private static func scheduleMismatchGuidance(for remote: GoogleCalendarEvent, call: ServiceCall) -> String {
+        let alert = alertGuidance(for: remote, call: call).map { " \($0)" } ?? ""
+        return "The saved Google event does not match the appointment time. Review the original event in Google Calendar; no event was created or changed.\(alert)"
     }
 
     static func checkMissingEvent(call: ServiceCall, workflow: GoogleCalendarWorkflow) async
         -> Result<MissingEventReview?, Error> {
         (await checkGoogleLink(call: call, workflow: workflow)).map(\.missingEventReview)
+    }
+
+    enum UnlinkedMatchReason: String, Equatable {
+        case appMarker, deterministicID, sameSchedule
+
+        var displayName: String {
+            switch self {
+            case .appMarker: "GunnAire job marker"
+            case .deterministicID: "GunnAire event ID"
+            case .sameSchedule: "same appointment time"
+            }
+        }
+    }
+
+    struct UnlinkedCalendarCandidate: Equatable {
+        let calendarID: String
+        let eventID: String
+        let summary: String?
+        let reason: UnlinkedMatchReason
+        let linkEligible: Bool
+    }
+
+    struct UnlinkedCalendarInspection {
+        let accountEmail: String
+        let originalCalendarID: String
+        let windowStart: Date
+        let windowEnd: Date
+        let searchedCalendarIDs: [String]
+        let writableCalendarIDs: [String]
+        let candidates: [UnlinkedCalendarCandidate]
+
+        /// A complete scoped search found no matching ID, marker, or schedule.
+        /// It is not proof that no event exists in another account or time slot.
+        var noMatchWithinScope: Bool { candidates.isEmpty }
+
+        var singleProvableCandidate: UnlinkedCalendarCandidate? {
+            let proven = candidates.filter { $0.reason != .sameSchedule }
+            guard proven.count == 1, let candidate = proven.first, candidate.linkEligible,
+                  writableCalendarIDs.contains(candidate.calendarID) else { return nil }
+            return candidate
+        }
+    }
+
+    struct UnlinkedEventLinkReview {
+        let call: ServiceCall
+        let workflow: GoogleCalendarWorkflow
+        let accountEmail: String
+        let originalCalendarID: String
+        let candidate: UnlinkedCalendarCandidate
+        fileprivate let revision: LinkRevision
+    }
+
+    struct ExistingEventLinkOutcome {
+        let message: String
+        let verifiedEvent: GoogleCalendarEvent?
+    }
+
+    static func linkReview(call: ServiceCall, workflow: GoogleCalendarWorkflow,
+                           inspection: UnlinkedCalendarInspection) -> UnlinkedEventLinkReview? {
+        guard let candidate = inspection.singleProvableCandidate,
+              AppAccess.normalizedEmail(workflow.auth.signedInEmail) == inspection.accountEmail,
+              !workflow.context.hasChanges, normalizedOptional(call.googleEventID) == nil,
+              !call.googleEventManagedByApp else { return nil }
+        return UnlinkedEventLinkReview(call: call, workflow: workflow,
+            accountEmail: inspection.accountEmail, originalCalendarID: inspection.originalCalendarID,
+            candidate: candidate, revision: LinkRevision(call))
+    }
+
+    /// A user-confirmed link only records the route and opaque ID of an event
+    /// already owned by this job. It performs no provider mutation.
+    static func linkExistingEvent(_ review: UnlinkedEventLinkReview) async -> Result<ExistingEventLinkOutcome, Error> {
+        var outcome: ExistingEventLinkOutcome?
+        let result = await review.workflow.run { workflow in
+            let call = review.call
+            guard LinkRevision(call) == review.revision,
+                  AppAccess.normalizedEmail(workflow.auth.signedInEmail) == review.accountEmail else {
+                throw GoogleCalendarWorkflowError.changed
+            }
+            let fresh = try await inspectUnlinkedCalendarJobReadOnly(call: call, workflow: workflow)
+            guard fresh.accountEmail == review.accountEmail,
+                  fresh.originalCalendarID == review.originalCalendarID,
+                  fresh.singleProvableCandidate == review.candidate,
+                  LinkRevision(call) == review.revision,
+                  fresh.writableCalendarIDs.contains(review.candidate.calendarID) else {
+                throw GoogleCalendarWorkflowError.changed
+            }
+            let candidate = review.candidate
+            guard GoogleAuthManager.calendarPathComponent(candidate.eventID) != nil,
+                  !isCalendarEventDeleted(calendarID: candidate.calendarID, eventID: candidate.eventID) else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            let remote: GoogleCalendarEvent = try await workflow.receive {
+                workflow.auth.fetchCalendarEvent(calendarID: candidate.calendarID, eventID: candidate.eventID,
+                    operation: workflow.operation, completion: $0)
+            }
+            try validateLegacyLinkRemote(remote, candidate: candidate, call: call)
+            guard try containsOriginalCall(call, in: workflow.context), !workflow.context.hasChanges,
+                  LinkRevision(call) == review.revision else { throw GoogleCalendarWorkflowError.changed }
+            try requireNoOtherLocalLink(eventID: candidate.eventID, callID: call.id, context: workflow.context)
+            let oldCalendar = call.googleCalendarID
+            let oldEvent = call.googleEventID
+            call.googleCalendarID = candidate.calendarID
+            call.googleEventID = candidate.eventID
+            let linkedRevision = LinkRevision(call)
+            workflow.setAdditionalValidation {
+                guard LinkRevision(call) == linkedRevision,
+                      !isCalendarEventDeleted(calendarID: candidate.calendarID, eventID: candidate.eventID) else {
+                    throw GoogleCalendarWorkflowError.changed
+                }
+                try requireNoOtherLocalLink(eventID: candidate.eventID, callID: call.id, context: workflow.context)
+            }
+            defer { workflow.setAdditionalValidation(nil) }
+            do { try workflow.saveChanges() }
+            catch {
+                call.googleCalendarID = oldCalendar
+                call.googleEventID = oldEvent
+                throw error
+            }
+            do {
+                let checked: GoogleCalendarEvent = try await workflow.receive {
+                    workflow.auth.fetchCalendarEvent(calendarID: candidate.calendarID, eventID: candidate.eventID,
+                        operation: workflow.operation, completion: $0)
+                }
+                try validateLegacyLinkRemote(checked, candidate: candidate, call: call)
+                outcome = ExistingEventLinkOutcome(message:
+                    "Linked the existing Google event for \(review.accountEmail) on \(candidate.calendarID). The saved link was verified again. No event or invitation was sent.",
+                    verifiedEvent: checked)
+            } catch {
+                outcome = ExistingEventLinkOutcome(message:
+                    "The existing Google event link was saved, but its follow-up verification could not finish. Check this link again before relying on it. No event or invitation was sent.",
+                    verifiedEvent: nil)
+            }
+            return outcome?.message ?? "The existing Google event link was saved without a provider write."
+        }
+        return result.flatMap { _ in
+            guard let outcome else { return .failure(GoogleCalendarWorkflowError.needsReview) }
+            return .success(outcome)
+        }
+    }
+
+    private static func validateLegacyLinkRemote(_ event: GoogleCalendarEvent,
+                                                  candidate: UnlinkedCalendarCandidate,
+                                                  call: ServiceCall) throws {
+        let marker = event.extendedProperties?.privateProperties?["gunnaireServiceCallID"]
+        guard event.id == candidate.eventID, event.status != "cancelled", event.isManagedByGunnAire,
+              marker == nil || marker == call.id.uuidString,
+              marker == call.id.uuidString || event.id == eventID(for: call.id),
+              remoteEventMatchesExactSchedule(call: call, remoteEvent: event) else {
+            throw GoogleCalendarWorkflowError.identity
+        }
+    }
+
+    private static func requireNoOtherLocalLink(eventID: String, callID: UUID, context: ModelContext) throws {
+        var descriptor = FetchDescriptor<ServiceCall>(predicate: #Predicate { $0.googleEventID == eventID })
+        descriptor.fetchLimit = 2
+        guard try context.fetch(descriptor).allSatisfy({ $0.id == callID }) else {
+            throw GoogleCalendarWorkflowError.identity
+        }
+    }
+
+    /// An explicit office decision is bound to the exact local appointment,
+    /// connected account, original writable calendar, and workspace operation.
+    /// The inspection is repeated before any publication, so this is never
+    /// treated as durable proof that a Google event does not exist elsewhere.
+    struct UnlinkedPublishReview {
+        let call: ServiceCall
+        let accountEmail: String
+        let originalCalendarID: String
+        let searchedCalendarCount: Int
+        fileprivate let searchedCalendarIDs: [String]
+        let workflow: GoogleCalendarWorkflow
+        private let revision: LinkRevision
+
+        fileprivate init(call: ServiceCall, inspection: UnlinkedCalendarInspection,
+                         workflow: GoogleCalendarWorkflow) {
+            self.call = call
+            accountEmail = inspection.accountEmail
+            originalCalendarID = inspection.originalCalendarID
+            searchedCalendarCount = inspection.searchedCalendarIDs.count
+            searchedCalendarIDs = inspection.searchedCalendarIDs
+            self.workflow = workflow
+            revision = LinkRevision(call)
+        }
+
+        fileprivate func matchesCurrentAppointment() -> Bool { revision == LinkRevision(call) }
+    }
+
+    static func prepareUnlinkedPublishReview(call: ServiceCall, inspection: UnlinkedCalendarInspection,
+                                             workflow: GoogleCalendarWorkflow) throws -> UnlinkedPublishReview {
+        try requireCall(call, workflow: workflow)
+        guard inspection.noMatchWithinScope, !inspection.searchedCalendarIDs.isEmpty,
+              inspection.searchedCalendarIDs.contains(inspection.originalCalendarID),
+              inspection.accountEmail == AppAccess.normalizedEmail(workflow.auth.signedInEmail),
+              workflow.auth.googleCalendarAuthorizationState == .ready else {
+            throw GoogleCalendarWorkflowError.needsReview
+        }
+        return UnlinkedPublishReview(call: call, inspection: inspection, workflow: workflow)
+    }
+
+    static func hasUnconfirmedLegacyCreateReservation(_ call: ServiceCall) -> Bool {
+        !call.googleEventManagedByApp && call.googleEventID == eventID(for: call.id) &&
+            call.googleEventConfirmedAt == nil && call.googleCalendarPendingAt != nil &&
+            (call.status == .scheduled || call.status == .inProgress)
+    }
+
+    /// Recover only the exact ID reserved by an explicit legacy create. A
+    /// complete bounded read may prove it is still missing in this account,
+    /// but never grants another POST or clears the local reservation.
+    static func checkReservedLegacyPublication(call: ServiceCall, workflow: GoogleCalendarWorkflow)
+        async -> Result<String, Error> {
+        await workflow.run { current in
+            try requireCall(call, workflow: current)
+            guard try containsOriginalCall(call, in: current.context), !current.context.hasChanges,
+                  hasUnconfirmedLegacyCreateReservation(call),
+                  current.auth.googleCalendarAuthorizationState == .ready,
+                  let id = normalizedOptional(call.googleEventID),
+                  !AppAccess.normalizedEmail(current.auth.signedInEmail).isEmpty else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            let calendars: [GoogleCalendar] = try await current.receive {
+                current.auth.fetchCalendarListForInspection(operation: current.operation, completion: $0)
+            }
+            guard !calendars.isEmpty, calendars.count <= 25,
+                  Set(calendars.map(\.id)).count == calendars.count,
+                  calendars.allSatisfy({ GoogleAuthManager.calendarPathComponent($0.id) != nil }) else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            let original = try canonicalCalendar(call.googleCalendarID, in: calendars,
+                email: current.signedInEmail)
+            guard original.isWritable else { throw GoogleCalendarWorkflowError.readOnly }
+            var found: [(GoogleCalendar, GoogleCalendarEvent)] = []
+            for calendar in calendars.sorted(by: { $0.id < $1.id }) {
+                do {
+                    let event: GoogleCalendarEvent = try await current.receive {
+                        current.auth.fetchCalendarEvent(calendarID: calendar.id, eventID: id,
+                            operation: current.operation, completion: $0)
+                    }
+                    found.append((calendar, event))
+                    guard found.count <= 1 else { throw GoogleCalendarWorkflowError.needsReview }
+                } catch GoogleAuthError.http(statusCode: 404) {
+                    // Only an exact 404 for every accessible calendar yields
+                    // a scoped missing result. Any other read failure stops.
+                }
+            }
+            try requireCall(call, workflow: current)
+            guard let (calendar, remote) = found.first else {
+                return "The reserved Google event ID was not found in this account's \(calendars.count) accessible calendar(s). No new event was sent. The original ID remains reserved to prevent a duplicate. Check the connected account and other possible time slots with your administrator before any new publication attempt."
+            }
+            guard calendar.isWritable else { throw GoogleCalendarWorkflowError.readOnly }
+            try validateRemote(remote, id: id, call: call)
+            guard remoteEventMatchesExactSchedule(call: call, remoteEvent: remote) else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            let previousCalendar = call.googleCalendarID
+            call.googleCalendarID = calendar.id
+            call.googleEventManagedByApp = true
+            do { try current.saveChanges() }
+            catch {
+                call.googleCalendarID = previousCalendar
+                call.googleEventManagedByApp = false
+                throw error
+            }
+            return try await publish(call: call, workflow: current)
+        }
+    }
+
+    /// The user has confirmed a new event after reviewing a scoped absence.
+    /// A second full scan runs inside the serialized workflow immediately
+    /// before a durable deterministic-ID reservation. It remains unmanaged
+    /// until Google proves the new event exists, so a failed local rollback
+    /// or an ambiguous POST response cannot authorize automatic recreation.
+    static func publishUnlinkedCalendarJob(_ review: UnlinkedPublishReview) async -> Result<String, Error> {
+        await review.workflow.run { workflow in
+            let call = review.call
+            guard review.matchesCurrentAppointment(),
+                  workflow.auth.googleCalendarAuthorizationState == .ready,
+                  AppAccess.normalizedEmail(workflow.auth.signedInEmail) == review.accountEmail else {
+                throw GoogleCalendarWorkflowError.changed
+            }
+            let fresh = try await inspectUnlinkedCalendarJobReadOnly(call: call, workflow: workflow)
+            guard review.matchesCurrentAppointment(), fresh.noMatchWithinScope,
+                  fresh.accountEmail == review.accountEmail,
+                  fresh.originalCalendarID == review.originalCalendarID,
+                  fresh.searchedCalendarIDs == review.searchedCalendarIDs else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            try workflow.check()
+            let id = eventID(for: call.id)
+            let previousCalendar = call.googleCalendarID
+            let previousPending = call.googleCalendarPendingAt
+            call.googleCalendarID = fresh.originalCalendarID
+            call.googleEventID = id
+            call.googleCalendarPendingAt = Date()
+            do { try workflow.saveChanges() }
+            catch {
+                call.googleCalendarID = previousCalendar
+                call.googleEventID = nil
+                call.googleCalendarPendingAt = previousPending
+                throw error
+            }
+            let calendarID = fresh.originalCalendarID
+            let saved: GoogleCalendarEvent
+            do {
+                saved = try await workflow.receive {
+                    workflow.auth.fetchCalendarEvent(calendarID: calendarID, eventID: id,
+                        operation: workflow.operation, completion: $0)
+                }
+            } catch GoogleAuthError.http(statusCode: 404) {
+                // This is the only path that may POST. It is reached after a
+                // complete fresh scan and a saved, single-use reservation.
+                let recipients: [GoogleWritableCalendarAttendee]?
+                do { recipients = try staffAttendees(for: call, workflow: workflow) }
+                catch GoogleCalendarStaffDeliveryError.staffEmail { recipients = nil }
+                var proposal = makeCalendarCreateEvent(for: call)
+                proposal.attendees = recipients?.filter {
+                    $0.email != GoogleCalendarStaffDelivery.email(calendarID)
+                }
+                var properties = proposal.extendedProperties?.privateProperties ?? [:]
+                properties[GoogleCalendarStaffDelivery.managedEmailsKey] =
+                    (proposal.attendees ?? []).map(\.email).sorted().joined(separator: ",")
+                proposal.extendedProperties = .init(privateProperties: properties)
+                proposal.id = id
+                do {
+                    saved = try await workflow.receive {
+                        workflow.auth.createCalendarEvent(calendarID: calendarID, event: proposal,
+                            operation: workflow.operation, completion: $0)
+                    }
+                } catch GoogleAuthError.http(statusCode: let code) where code == 401 || code == 403 {
+                    // Google's explicit denial did not create an event. If
+                    // access also disappeared before local rollback, the
+                    // unmanaged reservation is still safe and reviewable.
+                    try workflow.check()
+                    guard call.googleCalendarID == calendarID, call.googleEventID == id,
+                          !call.googleEventManagedByApp else {
+                        throw GoogleCalendarWorkflowError.changed
+                    }
+                    call.googleCalendarID = previousCalendar
+                    call.googleEventID = nil
+                    call.googleCalendarPendingAt = previousPending
+                    do { try workflow.saveChanges() }
+                    catch {
+                        call.googleCalendarID = calendarID
+                        call.googleEventID = id
+                        call.googleCalendarPendingAt = Date()
+                        throw error
+                    }
+                    throw GoogleAuthError.http(statusCode: code)
+                }
+            }
+            try requireCall(call, workflow: workflow)
+            try validateRemote(saved, id: id, call: call)
+            guard remoteEventMatchesExactSchedule(call: call, remoteEvent: saved) else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            call.googleEventManagedByApp = true
+            do { try workflow.saveChanges() }
+            catch {
+                call.googleEventManagedByApp = false
+                throw error
+            }
+            return try await publish(call: call, workflow: workflow)
+        }
+    }
+
+    /// Inspect a legacy nil-ID job without saving a link or issuing a write.
+    /// A failed calendar read, overfull page, or changed job never yields a
+    /// negative result that could later be mistaken for creation authority.
+    static func inspectUnlinkedCalendarJob(call: ServiceCall, workflow: GoogleCalendarWorkflow) async
+        -> Result<UnlinkedCalendarInspection, Error> {
+        var inspection: UnlinkedCalendarInspection?
+        let result = await workflow.run { current in
+            inspection = try await inspectUnlinkedCalendarJobReadOnly(call: call, workflow: current)
+            return "Read-only Google Calendar inspection finished. No event was created or linked."
+        }
+        return result.flatMap { _ in
+            guard let inspection else { return .failure(GoogleCalendarWorkflowError.needsReview) }
+            return .success(inspection)
+        }
+    }
+
+    private static func inspectUnlinkedCalendarJobReadOnly(call: ServiceCall, workflow: GoogleCalendarWorkflow)
+        async throws -> UnlinkedCalendarInspection {
+        try requireCall(call, workflow: workflow)
+        guard try containsOriginalCall(call, in: workflow.context), !workflow.context.hasChanges,
+              !call.googleEventManagedByApp, normalizedOptional(call.googleEventID) == nil,
+              call.googleCalendarPendingAt == nil, call.googleEventConfirmedAt == nil,
+              call.status == .scheduled || call.status == .inProgress,
+              call.scheduledDate.timeIntervalSince1970.isFinite,
+              call.duration.isFinite, call.duration > 0, call.duration <= 24 * 60 * 60 else {
+            throw GoogleCalendarWorkflowError.needsReview
+        }
+        let account = AppAccess.normalizedEmail(workflow.auth.signedInEmail)
+        guard !account.isEmpty else {
+            throw GoogleCalendarWorkflowError.identity
+        }
+        let end = call.scheduledDate.addingTimeInterval(call.duration)
+        let windowStart = call.scheduledDate.addingTimeInterval(-2 * 60 * 60)
+        let windowEnd = end.addingTimeInterval(2 * 60 * 60)
+        guard end.timeIntervalSince1970.isFinite,
+              windowStart.timeIntervalSince1970.isFinite,
+              windowEnd.timeIntervalSince1970.isFinite else {
+            throw GoogleCalendarWorkflowError.invalidDates
+        }
+        // Include every calendar the account lists, including calendars that
+        // normal schedule import omits. A scoped absence result is not sound
+        // if a moved event could be hidden by that import filter.
+        let listed: [GoogleCalendar] = try await workflow.receive {
+            workflow.auth.fetchCalendarListForInspection(operation: workflow.operation, completion: $0)
+        }
+        guard !listed.isEmpty, listed.count <= 25,
+              listed.allSatisfy({ !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              Set(listed.map(\.id)).count == listed.count,
+              listed.filter({ $0.primary == true }).count <= 1 else {
+            throw GoogleCalendarWorkflowError.needsReview
+        }
+        let list = listed.sorted(by: { $0.id < $1.id })
+        let original = try canonicalCalendar(call.googleCalendarID, in: list, email: workflow.signedInEmail)
+        guard original.isWritable else { throw GoogleCalendarWorkflowError.readOnly }
+        let deterministicID = eventID(for: call.id)
+        var candidates: [String: UnlinkedCalendarCandidate] = [:]
+        for calendar in list {
+            let key = "\(calendar.id)|\(deterministicID)"
+            do {
+                let event: GoogleCalendarEvent = try await workflow.receive {
+                    workflow.auth.fetchCalendarEvent(calendarID: calendar.id, eventID: deterministicID,
+                        operation: workflow.operation, completion: $0)
+                }
+                guard event.id == deterministicID else { throw GoogleCalendarWorkflowError.identity }
+                let candidate = UnlinkedCalendarCandidate(calendarID: calendar.id, eventID: event.id,
+                    summary: event.summary, reason: .deterministicID, linkEligible: false)
+                candidates[key] = UnlinkedCalendarCandidate(calendarID: calendar.id, eventID: event.id,
+                    summary: event.summary, reason: .deterministicID,
+                    linkEligible: (try? validateLegacyLinkRemote(event, candidate: candidate, call: call)) != nil)
+                guard candidates.count <= 20 else { throw GoogleCalendarWorkflowError.needsReview }
+            } catch GoogleAuthError.http(statusCode: 404) {
+                // Only an exact 404 on this ID may be treated as absent here.
+            }
+            let events: [GoogleCalendarEvent] = try await workflow.receive {
+                workflow.auth.fetchCalendarInspectionWindow(calendarID: calendar.id,
+                    timeMin: windowStart, timeMax: windowEnd,
+                    operation: workflow.operation, completion: $0)
+            }
+            for event in events {
+                guard GoogleAuthManager.calendarPathComponent(event.id) != nil,
+                      let start = parseEventDate(event.start), let finish = parseEventDate(event.end) else {
+                    throw GoogleCalendarWorkflowError.needsReview
+                }
+                let marker = event.extendedProperties?.privateProperties?["gunnaireServiceCallID"]
+                let matchesMarker = marker?.caseInsensitiveCompare(call.id.uuidString) == .orderedSame
+                let matchesSchedule = abs(start.timeIntervalSince(call.scheduledDate)) <= 60 &&
+                    abs(finish.timeIntervalSince(end)) <= 60
+                let reason: UnlinkedMatchReason
+                if matchesMarker { reason = .appMarker }
+                else if event.id == deterministicID { reason = .deterministicID }
+                else if matchesSchedule { reason = .sameSchedule }
+                else { continue }
+                let key = "\(calendar.id)|\(event.id)"
+                let candidate = UnlinkedCalendarCandidate(calendarID: calendar.id, eventID: event.id,
+                    summary: event.summary, reason: reason, linkEligible: false)
+                candidates[key] = UnlinkedCalendarCandidate(calendarID: calendar.id, eventID: event.id,
+                    summary: event.summary, reason: reason,
+                    linkEligible: reason != .sameSchedule &&
+                        (try? validateLegacyLinkRemote(event, candidate: candidate, call: call)) != nil)
+                guard candidates.count <= 20 else { throw GoogleCalendarWorkflowError.needsReview }
+            }
+        }
+        try requireCall(call, workflow: workflow)
+        return UnlinkedCalendarInspection(accountEmail: account, originalCalendarID: original.id,
+            windowStart: windowStart, windowEnd: windowEnd, searchedCalendarIDs: list.map(\.id),
+            writableCalendarIDs: list.filter(\.isWritable).map(\.id),
+            candidates: candidates.values.sorted {
+                $0.calendarID == $1.calendarID ? $0.eventID < $1.eventID : $0.calendarID < $1.calendarID
+            })
     }
 
     static func repairMissingEvent(_ review: MissingEventReview) async -> Result<String, Error> {
@@ -425,6 +998,20 @@ enum GoogleCalendarScheduleSync {
                 }
                 return "The original Google event is present. No new event was created."
             }
+            // The old confirmation described an event that is now absent.
+            // Keep the original reserved route, but persist an unconfirmed
+            // state before another provider write or a possible app exit.
+            try requireCall(call, workflow: workflow)
+            let initialConfirmation = call.googleEventConfirmedAt
+            let initialPending = call.googleCalendarPendingAt
+            call.googleEventConfirmedAt = nil
+            call.googleCalendarPendingAt = replacementPopupProofPendingAt
+            do { try workflow.saveChanges() }
+            catch {
+                call.googleEventConfirmedAt = initialConfirmation
+                call.googleCalendarPendingAt = initialPending
+                throw error
+            }
             let recipients: [GoogleWritableCalendarAttendee]?
             do { recipients = try staffAttendees(for: call, workflow: workflow) }
             catch GoogleCalendarStaffDeliveryError.staffEmail { recipients = nil }
@@ -437,33 +1024,66 @@ enum GoogleCalendarScheduleSync {
                 (proposal.attendees ?? []).map(\.email).sorted().joined(separator: ",")
             proposal.extendedProperties = .init(privateProperties: properties)
             proposal.id = id
-            let saved: GoogleCalendarEvent
+            var accepted: GoogleCalendarEvent
             do {
-                saved = try await workflow.receive {
+                accepted = try await workflow.receive {
                     workflow.auth.createCalendarEvent(calendarID: calendar.id, event: proposal,
                         operation: workflow.operation, completion: $0)
                 }
             } catch GoogleAuthError.http(statusCode: 409) {
                 // Another writer may have created the reserved ID between the
                 // last GET and POST. Reconcile only the exact original route.
-                saved = try await workflow.receive {
+                accepted = try await workflow.receive {
                     workflow.auth.fetchCalendarEvent(calendarID: calendar.id, eventID: id,
                         operation: workflow.operation, completion: $0)
                 }
             }
             try requireCall(call, workflow: workflow)
-            try validateRemote(saved, id: id, call: call)
-            guard remoteEventMatchesExactSchedule(call: call, remoteEvent: saved) else {
+            try validateRemote(accepted, id: id, call: call)
+            guard accepted.extendedProperties?.privateProperties?["gunnaireServiceCallID"] == call.id.uuidString,
+                  remoteEventMatchesExactSchedule(call: call, remoteEvent: accepted) else {
                 throw GoogleCalendarWorkflowError.needsReview
             }
-            if recipients != nil {
-                _ = try await deliverToStaff(call: call, remote: saved, calendarID: calendar.id,
-                                              workflow: workflow)
+            // A successful POST response or a 409 race is not proof that the
+            // replacement is visible in this calendar with its popup alert.
+            let saved: GoogleCalendarEvent
+            do {
+                saved = try await workflow.receive {
+                    workflow.auth.fetchCalendarEvent(calendarID: calendar.id, eventID: id,
+                        operation: workflow.operation, completion: $0)
+                }
+            } catch GoogleAuthError.http(statusCode: 404) {
+                throw GoogleCalendarWorkflowError.unconfirmedReadback
+            }
+            try requireCall(call, workflow: workflow)
+            try validateRemote(saved, id: id, call: call)
+            guard saved.extendedProperties?.privateProperties?["gunnaireServiceCallID"] == call.id.uuidString,
+                  remoteEventMatchesExactSchedule(call: call, remoteEvent: saved) else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            let delivered = recipients != nil
+                ? try await deliverToStaff(call: call, remote: saved, calendarID: calendar.id,
+                                           workflow: workflow)
+                : saved
+            guard delivered.extendedProperties?.privateProperties?["gunnaireServiceCallID"] == call.id.uuidString else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            guard hasExplicitAppointmentPopup(delivered) else {
+                throw GoogleCalendarWorkflowError.alertReview(
+                    "The replacement Google event exists, but its 30-minute popup reminder was not confirmed. Check the original event in Google Calendar before relying on an alert.")
             }
             try requireCall(call, workflow: workflow)
             if recipients == nil {
+                let previousPending = call.googleCalendarPendingAt
                 markCalendarCallLocallyEdited(call)
-                try workflow.saveChanges()
+                // The organizer event and popup are proven; keep only the
+                // outstanding staff invitation work in the normal outbox.
+                call.googleCalendarPendingAt = Date()
+                do { try workflow.saveChanges() }
+                catch {
+                    call.googleCalendarPendingAt = previousPending
+                    throw error
+                }
                 markStaffInvitationReview(for: call, workflow: workflow)
                 return "Google event confirmed. Staff invitations need attention: assign every technician and crew member a unique valid calendar email, then use Sync Google."
             }
@@ -533,7 +1153,7 @@ enum GoogleCalendarScheduleSync {
         if let original {
             try validateRemote(original, id: id, call: call)
             guard remoteEventMatchesExactSchedule(call: call, remoteEvent: original) else {
-                throw GoogleCalendarWorkflowError.needsReview
+                throw GoogleCalendarWorkflowError.alertReview(scheduleMismatchGuidance(for: original, call: call))
             }
         }
         return (calendar, id, original)
@@ -684,10 +1304,13 @@ enum GoogleCalendarScheduleSync {
         for call in confirmed.prefix(25) {
             do {
                 try workflow.focus(on: [call])
-                let exists = try await verifyConfirmedLink(call: call, calendars: confirmationCalendars,
+                let remote = try await verifyConfirmedLink(call: call, calendars: confirmationCalendars,
                                                            workflow: workflow)
                 checked += 1
-                if !exists {
+                if let remote, let warning = appointmentAlertGuidance(for: remote) {
+                    reviewErrors.append(warning)
+                }
+                if remote == nil {
                     guard let originalID = normalizedOptional(call.googleEventID) else {
                         throw GoogleCalendarWorkflowError.identity
                     }
@@ -709,11 +1332,31 @@ enum GoogleCalendarScheduleSync {
         }
         try workflow.focus(on: nil)
         let imported = try await importSchedule(workflow: workflow)
+        let visibleUnlinkedIDs = Set(verifyConfirmedCalls.filter { call in
+            !call.googleEventManagedByApp && normalizedOptional(call.googleEventID) == nil &&
+                (call.status == .scheduled || call.status == .inProgress)
+        }.map(\.id))
         let review = reviewErrors.first.map { " \(reviewErrors.count) update(s) still need review. \($0)" } ?? ""
         let linkCheck = verifyConfirmedCalls.isEmpty ? "" :
             " Checked \(checked) confirmed selected-day/upcoming Google link(s) (up to 25 per sync)." +
             (confirmed.count > 25 ? " \(confirmed.count - 25) more link(s) were not checked; use Check Google Link on those appointments." : "")
-        return "Published \(outcome.published) pending calendar update(s).\(review)\(linkCheck) \(imported)"
+        let unlinkedReview: String
+        if !visibleUnlinkedIDs.isEmpty {
+            let account = AppAccess.normalizedEmail(workflow.auth.signedInEmail)
+            let accountLabel = account.isEmpty ? "the connected Google account" : account
+            let singular = visibleUnlinkedIDs.count == 1
+            let job = singular ? "job has" : "jobs have"
+            let published = singular ? "was" : "were"
+            unlinkedReview = " \(visibleUnlinkedIDs.count) displayed scheduled \(job) no Google event link and \(published) not published for \(accountLabel). Open each affected job in Schedule and choose Review Google publication. That read-only review checks only calendars accessible to this account near the saved appointment time; an event may exist in another account or time slot."
+        } else if outcome.published == 0 {
+            unlinkedReview = " Older scheduled jobs without a Google event link are not included in automatic publication; check their Schedule cards for review."
+        } else {
+            unlinkedReview = ""
+        }
+        let publication = outcome.published == 0
+            ? "No pending app-managed calendar updates were published."
+            : "Published \(outcome.published) pending calendar update(s)."
+        return "\(publication)\(review)\(linkCheck)\(unlinkedReview) \(imported)"
     }
 
     struct PendingOutcome {
@@ -724,25 +1367,59 @@ enum GoogleCalendarScheduleSync {
         }
     }
 
-    static func publishPending(workflow: GoogleCalendarWorkflow) async throws -> PendingOutcome {
+    static func publishPending(workflow: GoogleCalendarWorkflow, pageSize: Int = 100,
+                               maximumPages: Int? = nil, maximumPublications: Int? = nil,
+                               startingOffset: Int = 0, backgroundCandidatesOnly: Bool = false,
+                               onBackgroundPage: ((Int) -> Void)? = nil) async throws -> PendingOutcome {
+        guard pageSize > 0, maximumPages.map({ $0 > 0 }) ?? true,
+              maximumPublications.map({ $0 > 0 }) ?? true else {
+            return PendingOutcome(published: 0, reviewErrors: [])
+        }
         try workflow.focus(on: nil)
         try workflow.check()
         guard !workflow.context.hasChanges else { throw GoogleCalendarWorkflowError.changed }
         var published = 0
         var reviewErrors: [String] = []
-        var offset = 0
+        var offset = max(0, startingOffset)
+        var pages = 0
         while true {
             try workflow.focus(on: nil)
             try workflow.check()
-            var descriptor = FetchDescriptor<ServiceCall>(
-                predicate: #Predicate { $0.googleEventManagedByApp || $0.googleCalendarPendingAt != nil },
-                sortBy: [SortDescriptor(\.scheduledDate), SortDescriptor(\.id)])
-            descriptor.fetchLimit = 100
-            descriptor.fetchOffset = offset
-            let page = try workflow.context.fetch(descriptor)
-            guard !page.isEmpty else { break }
-            for call in page where needsOutboundSync(call) {
+            let page: [ServiceCall]
+            let backgroundPage: BackgroundCandidatePage?
+            if backgroundCandidatesOnly {
+                let candidatePage = try backgroundCandidatePage(context: workflow.context,
+                                                                offset: offset, pageSize: pageSize)
+                page = candidatePage.calls
+                backgroundPage = candidatePage
+            } else {
+                backgroundPage = nil
+                var descriptor = FetchDescriptor<ServiceCall>(
+                    predicate: #Predicate { $0.googleEventManagedByApp || $0.googleCalendarPendingAt != nil },
+                    sortBy: [SortDescriptor(\.scheduledDate), SortDescriptor(\.id)])
+                descriptor.fetchLimit = pageSize
+                descriptor.fetchOffset = offset
+                page = try workflow.context.fetch(descriptor)
+            }
+            guard !page.isEmpty else {
+                if let backgroundPage { onBackgroundPage?(backgroundPage.nextOffset) }
+                break
+            }
+            pages += 1
+            for (index, call) in page.enumerated() {
+                // Advance only past inspected rows, even when this attempt fails.
+                // A short queue must not restart at the same failing first job.
+                defer {
+                    if let backgroundPage {
+                        onBackgroundPage?(backgroundPage.nextOffset(afterInspecting: index))
+                    }
+                }
+                guard needsOutboundSync(call) else { continue }
                 try workflow.focus(on: [call])
+                guard call.customer != nil else {
+                    reviewErrors.append("An appointment is waiting for its customer to finish syncing. It remains saved and will be retried automatically.")
+                    continue
+                }
                 // Keep the same company/provider operation throughout the batch.
                 // Any failed/uncertain write stops this run; its pending marker stays.
                 markCalendarCallLocallyEdited(call)
@@ -750,13 +1427,17 @@ enum GoogleCalendarScheduleSync {
                 do {
                     if call.status == .cancelled { _ = try await cancel(call: call, workflow: workflow) }
                     else {
-                        _ = try await publish(call: call, workflow: workflow)
+                        _ = try await publish(call: call, workflow: workflow,
+                            reminderWarning: { reviewErrors.append($0) })
                         if staffInvitationsNeedAttention(for: call, connectedGoogleEmail: workflow.auth.signedInEmail,
                                                          workspaceEmail: workflow.signedInEmail) {
                             reviewErrors.append(GoogleCalendarStaffDeliveryError.staffEmail.localizedDescription)
                         }
                     }
                     published += 1
+                    if maximumPublications.map({ published >= $0 }) == true {
+                        return PendingOutcome(published: published, reviewErrors: reviewErrors)
+                    }
                 } catch {
                     // A stale route or legacy guest review must not starve unrelated
                     // pending jobs. Session changes and uncertain transport stop all.
@@ -767,16 +1448,93 @@ enum GoogleCalendarScheduleSync {
                 }
             }
             offset += page.count
+            if maximumPages.map({ pages >= $0 }) == true { break }
             await Task.yield()
         }
         return PendingOutcome(published: published, reviewErrors: reviewErrors)
+    }
+
+    /// The short refresh scans only durable outbound candidates. A rotating
+    /// cursor also advances past stale/review-only rows and survives relaunches.
+    static func backgroundCandidatePage(context: ModelContext, offset: Int, pageSize: Int = 8,
+                                        now: Date = Date()) throws -> BackgroundCandidatePage {
+        guard pageSize > 0 else { return BackgroundCandidatePage(calls: [], offset: 0, nextOffset: 0) }
+        let today = Calendar.current.startOfDay(for: now)
+        var descriptor = FetchDescriptor<ServiceCall>(
+            predicate: #Predicate {
+                $0.googleCalendarPendingAt != nil ||
+                    ($0.googleEventManagedByApp && $0.googleEventConfirmedAt == nil &&
+                     $0.scheduledDate >= today)
+            }, sortBy: [SortDescriptor(\.scheduledDate), SortDescriptor(\.id)])
+        descriptor.fetchLimit = pageSize
+        var start = max(0, offset)
+        descriptor.fetchOffset = start
+        var calls = try context.fetch(descriptor)
+        if calls.isEmpty, start > 0 {
+            start = 0
+            descriptor.fetchOffset = 0
+            calls = try context.fetch(descriptor)
+        }
+        return BackgroundCandidatePage(calls: calls, offset: start,
+            nextOffset: calls.count < pageSize ? 0 : start + calls.count)
+    }
+
+    /// A short iOS refresh handles at most one saved outbound appointment.
+    /// The original workspace/provider operation and reservation rules are the
+    /// same as the foreground publisher; cancellation belongs to this task.
+    static func backgroundPublishPending(auth: GoogleAuthManager, context: ModelContext,
+                                         signedInEmail: String?,
+                                         isExpired: @escaping () -> Bool) async -> Result<PendingOutcome, Error> {
+        guard auth.googleCalendarAuthorizationState == .ready,
+              hasPotentialOutboundSync(in: context) else {
+            return .success(PendingOutcome(published: 0, reviewErrors: []))
+        }
+        do {
+            guard let companyID = CompanyWorkspaceAccessController.shared.verifiedCompanyID else {
+                return .failure(GoogleCalendarWorkflowError.accessDenied)
+            }
+            let cursorKey = "GunnAireCalendarBackgroundCursor.v1.\(companyID.uuidString)." +
+                "\(AppAccess.normalizedEmail(signedInEmail)).\(AppAccess.normalizedEmail(auth.signedInEmail))"
+            let startingOffset = UserDefaults.standard.integer(forKey: cursorKey)
+            let workflow = try GoogleCalendarWorkflow(auth: auth, context: context,
+                                                       signedInEmail: signedInEmail)
+            installBackgroundExpirationFence(on: workflow, isExpired: isExpired)
+            var outcome: PendingOutcome?
+            let result = await workflow.run { active in
+                let published = try await publishPending(workflow: active, pageSize: 8,
+                                                         maximumPages: 1, maximumPublications: 1,
+                                                         startingOffset: startingOffset,
+                                                         backgroundCandidatesOnly: true,
+                                                         onBackgroundPage: { nextOffset in
+                                                             UserDefaults.standard.set(nextOffset, forKey: cursorKey)
+                                                         })
+                outcome = published
+                return "Published \(published.published) pending calendar update(s)."
+            }
+            switch result {
+            case .success:
+                guard let outcome else { return .failure(GoogleCalendarWorkflowError.changed) }
+                return .success(outcome)
+            case .failure(let error):
+                return .failure(error)
+            }
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func installBackgroundExpirationFence(on workflow: GoogleCalendarWorkflow,
+                                                 isExpired: @escaping () -> Bool) {
+        workflow.setAdditionalValidation {
+            guard !isExpired() else { throw CancellationError() }
+        }
     }
 
     /// Read the saved route first. Only its 404 triggers a bounded same-ID
     /// search across accessible calendars. Neither result authorizes creation;
     /// Check Google Link retains the operator's guarded repair decision.
     private static func verifyConfirmedLink(call: ServiceCall, calendars: [GoogleCalendar],
-                                            workflow: GoogleCalendarWorkflow) async throws -> Bool {
+                                            workflow: GoogleCalendarWorkflow) async throws -> GoogleCalendarEvent? {
         try requireCall(call, workflow: workflow)
         guard let id = normalizedOptional(call.googleEventID),
               GoogleAuthManager.calendarPathComponent(id) != nil else {
@@ -793,14 +1551,14 @@ enum GoogleCalendarScheduleSync {
             try requireCall(call, workflow: workflow)
             try await requireNoMovedEvent(id: id, originalCalendarID: calendar.id,
                                           calendars: calendars, workflow: workflow)
-            return false
+            return nil
         }
         try requireCall(call, workflow: workflow)
         try validateRemote(remote, id: id, call: call)
         guard remoteEventMatchesExactSchedule(call: call, remoteEvent: remote) else {
             throw GoogleCalendarWorkflowError.needsReview
         }
-        return true
+        return remote
     }
 
     static func deleteImmediately(call: ServiceCall, auth: GoogleAuthManager, modelContext: ModelContext,
@@ -1004,7 +1762,8 @@ enum GoogleCalendarScheduleSync {
         return value
     }
 
-    static func publish(call: ServiceCall, workflow: GoogleCalendarWorkflow) async throws -> String {
+    static func publish(call: ServiceCall, workflow: GoogleCalendarWorkflow,
+                        reminderWarning: ((String) -> Void)? = nil) async throws -> String {
         try requireCall(call, workflow: workflow)
         if !call.googleEventManagedByApp {
             guard isWriteBackRequested(call), canWriteBackImportedEvent(call) else {
@@ -1096,8 +1855,9 @@ enum GoogleCalendarScheduleSync {
             properties[GoogleCalendarStaffDelivery.managedEmailsKey] = (proposal.attendees ?? []).map(\.email).sorted().joined(separator: ",")
             proposal.extendedProperties = .init(privateProperties: properties)
             proposal.id = id
+            let created: GoogleCalendarEvent
             do {
-                saved = try await workflow.receive {
+                created = try await workflow.receive {
                     workflow.auth.createCalendarEvent(calendarID: calendar.id, event: proposal,
                         operation: workflow.operation, completion: $0)
                 }
@@ -1124,14 +1884,36 @@ enum GoogleCalendarScheduleSync {
                 }
                 throw GoogleAuthError.http(statusCode: code)
             }
+            try requireCall(call, workflow: workflow)
+            try validateRemote(created, id: id, call: call)
+            guard remoteEventMatchesExactSchedule(call: call, remoteEvent: created) else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+            // A POST response is not evidence that the event is visible on
+            // the selected Google calendar. Read back only the reserved ID;
+            // a failed read retains it so recovery cannot create twice.
+            do {
+                saved = try await workflow.receive {
+                    workflow.auth.fetchCalendarEvent(calendarID: calendar.id, eventID: id,
+                        operation: workflow.operation, completion: $0)
+                }
+            } catch GoogleAuthError.http(statusCode: 404) {
+                throw GoogleCalendarWorkflowError.unconfirmedReadback
+            }
         }
         try requireCall(call, workflow: workflow)
         try validateRemote(saved, id: id, call: call)
         guard remoteEventMatchesExactSchedule(call: call, remoteEvent: saved) else {
             throw GoogleCalendarWorkflowError.needsReview
         }
-        if recipients != nil {
-            _ = try await deliverToStaff(call: call, remote: saved, calendarID: calendar.id, workflow: workflow)
+        let delivered = recipients != nil
+            ? try await deliverToStaff(call: call, remote: saved, calendarID: calendar.id, workflow: workflow)
+            : saved
+        if (id == eventID(for: call.id) && call.googleEventConfirmedAt == nil) ||
+           replacementPopupProofRequired(call),
+           !hasExplicitAppointmentPopup(delivered) {
+            throw GoogleCalendarWorkflowError.alertReview(
+                "The Google event exists, but its 30-minute popup reminder was not confirmed. Check the original event in Google Calendar before relying on an alert.")
         }
         try requireCall(call, workflow: workflow)
         let previousCalendar = call.googleCalendarID, previousID = call.googleEventID
@@ -1143,7 +1925,11 @@ enum GoogleCalendarScheduleSync {
             call.googleEventConfirmedAt = Date()
             call.googleCalendarPendingAt = nil
         }
-        else { markCalendarCallLocallyEdited(call) }
+        else {
+            let popupProofCompleted = replacementPopupProofRequired(call)
+            markCalendarCallLocallyEdited(call)
+            if popupProofCompleted { call.googleCalendarPendingAt = Date() }
+        }
         do { try workflow.saveChanges() }
         catch {
             call.googleCalendarID = previousCalendar
@@ -1152,13 +1938,21 @@ enum GoogleCalendarScheduleSync {
             call.googleCalendarPendingAt = previousPending
             throw error
         }
+        let alert = appointmentAlertGuidance(for: delivered)
+        if let alert { reminderWarning?(alert) }
+        let alertSuffix = alert.map { " \($0)" } ?? ""
         if recipients == nil {
             markStaffInvitationReview(for: call, workflow: workflow)
-            return "Google event confirmed. Staff invitations need attention: assign every technician and crew member a unique valid calendar email, then use Sync Google."
+            return "Google event confirmed. Staff invitations need attention: assign every technician and crew member a unique valid calendar email, then use Sync Google.\(alertSuffix)"
         }
         clearStaffInvitationReview(for: call)
         clearCalendarCallLocallyEdited(call)
-        return "Schedule confirmed in Google Calendar. Assigned staff invitations, if any, use each recipient's Google Calendar notification settings; enable this calendar and alerts in your calendar app."
+        return "Schedule confirmed in Google Calendar. Assigned staff invitations, if any, use each recipient's Google Calendar notification settings; enable this calendar and alerts in your calendar app.\(alertSuffix)"
+    }
+
+    private static func hasExplicitAppointmentPopup(_ event: GoogleCalendarEvent) -> Bool {
+        guard let reminders = event.reminders, !reminders.useDefault else { return false }
+        return reminders.overrides?.contains { $0.method == "popup" && $0.minutes == 30 } == true
     }
 
     /// Adopt only the original, explicitly edited imported event. A marker
@@ -1181,6 +1975,17 @@ enum GoogleCalendarScheduleSync {
         try requireCall(call, workflow: workflow)
         guard remote.id == id, remote.status != "cancelled" else { throw GoogleCalendarWorkflowError.needsReview }
         var properties = remote.extendedProperties?.privateProperties ?? [:]
+        if id == eventID(for: call.id), call.googleCalendarPendingAt != nil {
+            // A legacy create reservation must never adopt an unrelated
+            // Google event with the same ID, or move a remotely changed job
+            // after a lost reply. It may only recover the exact create that
+            // this appointment requested.
+            guard remote.isManagedByGunnAire,
+                  properties["gunnaireServiceCallID"] == call.id.uuidString,
+                  remoteEventMatchesExactSchedule(call: call, remoteEvent: remote) else {
+                throw GoogleCalendarWorkflowError.needsReview
+            }
+        }
         if let marker = properties["gunnaireServiceCallID"] {
             guard marker == call.id.uuidString else { throw GoogleCalendarWorkflowError.identity }
         } else if remote.isManagedByGunnAire {
@@ -1447,7 +2252,10 @@ enum GoogleCalendarScheduleSync {
                 }
                 call.googleCalendarID = plan.calendarID
                 call.googleEventID = plan.event.id
-                call.googleEventManagedByApp = plan.event.isManagedByGunnAire
+                // A route-only manual link must not silently acquire
+                // automatic publication authority during later import.
+                call.googleEventManagedByApp = plan.existing == nil
+                    ? plan.event.isManagedByGunnAire : call.googleEventManagedByApp
                 call.eventTitle = mergedImportedCalendarTitle(remoteValue: plan.event.summary,
                     existingValue: call.eventTitle, isManagedByApp: call.googleEventManagedByApp)
                 call.type = inferCallType(from: plan.event.summary, description: plan.event.description)

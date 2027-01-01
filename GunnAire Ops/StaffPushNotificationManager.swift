@@ -99,6 +99,22 @@ nonisolated enum StaffPushNotificationRouteParser {
         }
         return invoiceID
     }
+
+    static func serviceRequestID(from userInfo: [AnyHashable: Any]) -> UUID? {
+        guard let payload = userInfo["gunnaire"] as? [String: Any],
+              let version = payload["version"] as? NSNumber,
+              version.intValue == 1,
+              payload["route"] as? String == "serviceRequestsQueue",
+              let recordID = payload["recordID"] as? String,
+              let requestID = UUID(uuidString: recordID),
+              let eventID = payload["eventID"] as? String,
+              eventID.hasPrefix("customer-service-request:"),
+              let eventRequestID = UUID(uuidString: String(eventID.dropFirst("customer-service-request:".count))),
+              eventRequestID == requestID else {
+            return nil
+        }
+        return requestID
+    }
 }
 
 @MainActor
@@ -187,6 +203,8 @@ final class StaffPushNotificationManager: NSObject, ObservableObject {
     }
 
     func activateForCurrentSessionIfNeeded() async {
+        DailyReminderController.shared.resumePendingTap()
+        Task { await DailyReminderController.shared.refresh() }
         await restoreStoredPreference()
         guard !applyUITestStateIfRequested() else { return }
         await refreshAndRegisterIfNeeded()
@@ -472,9 +490,11 @@ extension StaffPushNotificationManager: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if StaffPushNotificationRouteParser.paymentCollectionInvoiceID(
-            from: notification.request.content.userInfo
-        ) != nil {
+        let userInfo = notification.request.content.userInfo
+        if (DailyScheduleReminder(request: notification.request) != nil &&
+                UserDefaults.standard.bool(forKey: "hasAuthenticatedUser"))
+            || StaffPushNotificationRouteParser.paymentCollectionInvoiceID(from: userInfo) != nil
+            || StaffPushNotificationRouteParser.serviceRequestID(from: userInfo) != nil {
             completionHandler([.banner, .list, .sound])
         } else {
             completionHandler([])
@@ -486,10 +506,17 @@ extension StaffPushNotificationManager: UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        if let invoiceID = StaffPushNotificationRouteParser.paymentCollectionInvoiceID(
+        if let reminder = DailyScheduleReminder(request: response.notification.request),
+           response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            Task { @MainActor in DailyReminderController.shared.openToday(for: reminder) }
+        } else if let invoiceID = StaffPushNotificationRouteParser.paymentCollectionInvoiceID(
             from: response.notification.request.content.userInfo
         ) {
             GunnAireAppIntentRouter.storeFieldPaymentCollectionRoute(invoiceID)
+        } else if let requestID = StaffPushNotificationRouteParser.serviceRequestID(
+            from: response.notification.request.content.userInfo
+        ) {
+            GunnAireAppIntentRouter.storeServiceRequestsQueueRoute(requestID)
         }
         completionHandler()
     }
@@ -513,6 +540,7 @@ final class GunnAireApplicationDelegate: NSObject, UIApplicationDelegate {
         // Started first so the launch stopwatch sees as much of startup as the
         // app can observe, and so a crash during startup is still recorded.
         AppPerformanceDiagnostics.shared.start()
+        BackgroundProviderRecovery.shared.registerAtLaunch()
         StaffPushNotificationManager.shared.configureAtLaunch()
         return true
     }

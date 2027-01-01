@@ -2578,36 +2578,40 @@ struct OnsiteDocumentationView: View {
         selectedServiceCallID = pendingID
     }
 
-    private func validateDocumentWorkspace(request: UUID) throws {
+    @discardableResult
+    private func validateDocumentWorkspace(request: UUID) throws -> QuickBooksBillingAccessPolicy.UserCensus {
         try documentExportLifetime.check(request)
         guard GunnAireCloudKit.usesTestDatabase ||
                 CompanyWorkspaceAccessController.shared.authorizedContainer === modelContext.container else {
             throw WorkspaceProviderAccessError.unavailable
         }
-        let currentUsers = try modelContext.fetch(FetchDescriptor<AppUser>())
+        let census = try QuickBooksBillingAccessPolicy.userCensus(context: modelContext)
+        let currentUsers = census.users
         guard AppAccess.canAccessSidebarItem(.onsiteDocumentation,
             email: currentUserEmail, users: currentUsers) else { throw GmailComposeError.access }
+        return census
     }
 
     private func validateDocumentAccess(
-        call: ServiceCall?, document: QuickBooksBillingDocument?, includesFinancials: Bool
+        call: ServiceCall?, document: QuickBooksBillingDocument?, includesFinancials: Bool,
+        priorCensus: QuickBooksBillingAccessPolicy.UserCensus? = nil
     ) throws {
-        let currentUsers = try modelContext.fetch(FetchDescriptor<AppUser>())
+        let census: QuickBooksBillingAccessPolicy.UserCensus
+        if let priorCensus { census = priorCensus }
+        else { census = try QuickBooksBillingAccessPolicy.userCensus(context: modelContext) }
+        let currentUsers = census.users
         guard !includesFinancials ||
             AppAccess.canViewBillingFinancialDetails(email: currentUserEmail, users: currentUsers) ||
             AppAccess.canCollectFieldPayments(email: currentUserEmail, users: currentUsers) else {
             throw GmailComposeError.access
         }
         if let document {
-            try QuickBooksBillingAccessPolicy.validate(context: modelContext, document: document)
+            try QuickBooksBillingAccessPolicy.validate(context: modelContext, document: document, census: census)
         }
         if let call {
             guard isCurrentRecord(call), isCurrentRecord(call.customer) else { throw GmailDraftError.businessChanged }
-            let currentTechnicians = try modelContext.fetch(FetchDescriptor<Technician>())
-            guard AppAccess.visibleServiceCallIDs(email: currentUserEmail, users: currentUsers,
-                serviceCalls: [call], technicians: currentTechnicians).contains(call.id) else {
-                throw GmailComposeError.access
-            }
+            try CustomerDocumentServiceCallAccess.require(call: call, context: modelContext,
+                email: currentUserEmail, users: currentUsers)
         }
     }
 
@@ -2620,26 +2624,26 @@ struct OnsiteDocumentationView: View {
         invoiceID: UUID?,
         estimateID: UUID?,
         membershipIsIntact: @escaping @MainActor () -> Bool,
-        validateAccess: @escaping @MainActor () throws -> Void,
+        validateAccess: @escaping @MainActor (QuickBooksBillingAccessPolicy.UserCensus) throws -> Void,
         export: (@escaping @MainActor () throws -> Void) async throws -> URL
     ) async throws -> OnsiteDocumentExportLifetime.Result {
-        try validateDocumentWorkspace(request: request)
+        let initialCensus = try validateDocumentWorkspace(request: request)
         let context = modelContext
         let email = AppAccess.normalizedEmail(currentUserEmail)
         let selection = selectedServiceCallID
         let operation = try WorkspaceProviderOperation.capture { true }
         guard membershipIsIntact() else { throw GmailDraftError.businessChanged }
-        try validateAccess()
+        try validateAccess(initialCensus)
         let business = GmailBusinessContext(customerID: customerID, serviceCallID: serviceCallID,
             invoiceID: invoiceID, estimateID: estimateID, workflow: .customerDocument)
         let origin = try GmailDraftBusinessSnapshot.capture(business, context: context)
         return try await documentExportLifetime.export(request: request, validateCurrent: {
             try operation.check()
-            try validateDocumentWorkspace(request: request)
+            let census = try validateDocumentWorkspace(request: request)
             guard modelContext === context, selectedServiceCallID == selection,
                   AppAccess.normalizedEmail(currentUserEmail) == email,
                   membershipIsIntact() else { throw GmailDraftError.businessChanged }
-            try validateAccess()
+            try validateAccess(census)
             try GmailDraftBusinessSnapshot.validate(origin, business: business, context: context)
         }, render: export)
     }
@@ -2674,8 +2678,9 @@ struct OnsiteDocumentationView: View {
                     (linkedInvoice.map { isCurrentRecord($0) } ?? true) &&
                     (linkedEstimate.map { isCurrentRecord($0) } ?? true)
                 },
-                validateAccess: {
-                    try validateDocumentAccess(call: call, document: nil, includesFinancials: includesFinancials)
+                validateAccess: { census in
+                    try validateDocumentAccess(call: call, document: nil, includesFinancials: includesFinancials,
+                        priorCensus: census)
                 }
             ) { authorize in
                 try await CustomerDocumentExporter.exportOnsiteReportOffMainActor(
@@ -2750,6 +2755,7 @@ struct OnsiteDocumentationView: View {
             }
 
             try modelContext.save()
+            AutomaticGoogleDriveArchive.shared.wakeAfterSave(attachment, context: modelContext)
             syncGeneratedOnsiteReportToCompanyStorage(attachment, data: data) {
                 try validateDocumentAccess(call: call, document: nil, includesFinancials: includesFinancials)
             }
@@ -2807,8 +2813,9 @@ struct OnsiteDocumentationView: View {
                     isCurrentRecord(call) && isCurrentRecord(estimate) && isCurrentRecord(customer) &&
                     call.linkedEstimateID == originalEstimateLink
                 },
-                validateAccess: {
-                    try validateDocumentAccess(call: call, document: .estimate(estimate), includesFinancials: false)
+                validateAccess: { census in
+                    try validateDocumentAccess(call: call, document: .estimate(estimate), includesFinancials: false,
+                        priorCensus: census)
                 }
             ) { authorize in
                 try await CustomerDocumentExporter.exportEstimateOffMainActor(
@@ -2851,8 +2858,9 @@ struct OnsiteDocumentationView: View {
                     isCurrentRecord(invoice) && isCurrentRecord(customer) &&
                     (linkedCall.map { isCurrentRecord($0) } ?? true)
                 },
-                validateAccess: {
-                    try validateDocumentAccess(call: linkedCall, document: .invoice(invoice), includesFinancials: true)
+                validateAccess: { census in
+                    try validateDocumentAccess(call: linkedCall, document: .invoice(invoice), includesFinancials: true,
+                        priorCensus: census)
                 }
             ) { authorize in
                 try await CustomerDocumentExporter.exportInvoiceOffMainActor(
@@ -2926,6 +2934,7 @@ struct OnsiteDocumentationView: View {
                 attachment = generated
             }
             try modelContext.save()
+            AutomaticGoogleDriveArchive.shared.wakeAfterSave(attachment, context: modelContext)
             syncGeneratedBillingDocumentToCompanyStorage(attachment, data: data, validateAccess: validateUploadAccess)
             try QuickBooksInvoiceAttachmentSync.syncPendingServiceReports(
                 estimates: estimates,
@@ -3007,6 +3016,7 @@ struct OnsiteDocumentationView: View {
             do {
                 try operation.check()
                 let response = try await GunnAireBackendService.uploadDocument(
+                    operationID: try attachment.retainedCompanyUploadOperationID(),
                     data: data, filename: filename, contentType: contentType, kind: kind,
                     serviceCallID: serviceCallID, invoiceID: invoiceID, estimateID: estimateID,
                     maintenanceContractID: maintenanceContractID, customerEquipmentID: equipmentID,
@@ -3037,6 +3047,7 @@ private extension String {
 @MainActor
 final class CustomerDocumentUpload {
     nonisolated struct Payload: Sendable {
+        let operationID: UUID
         let data: Data
         let filename: String
         let contentType: String
@@ -3123,7 +3134,7 @@ final class CustomerDocumentUpload {
         try check()
         self.attachment = attachment
         self.context = context
-        payload = Payload(data: data, filename: metadata.filename, contentType: metadata.contentType,
+        payload = Payload(operationID: try attachment.retainedCompanyUploadOperationID(), data: data, filename: metadata.filename, contentType: metadata.contentType,
             kind: metadata.kind, serviceCallID: metadata.serviceCallID, invoiceID: metadata.invoiceID,
             estimateID: metadata.estimateID, maintenanceContractID: metadata.maintenanceContractID,
             customerEquipmentID: metadata.equipmentID, equipmentName: equipmentName, customerName: customerName)
@@ -3172,6 +3183,7 @@ final class CustomerDocumentUpload {
 
     private static func upload(_ payload: Payload, operation: WorkspaceProviderOperation) async throws -> String {
         let response = try await GunnAireBackendService.uploadDocument(
+            operationID: payload.operationID,
             data: payload.data, filename: payload.filename, contentType: payload.contentType, kind: payload.kind,
             serviceCallID: payload.serviceCallID, invoiceID: payload.invoiceID, estimateID: payload.estimateID,
             maintenanceContractID: payload.maintenanceContractID, customerEquipmentID: payload.customerEquipmentID,
@@ -3256,6 +3268,8 @@ private struct CustomerEditorView: View {
     @State private var maintenanceAgreementPendingCancellation: RecurringMaintenanceContract?
     @State private var maintenanceAgreementCancellationReason = ""
     @State private var customerActionMessage: String?
+    @State private var serviceLocationNeedingChoice: CustomerServiceLocation?
+    @State private var customerSaveFailure: String?
     @State private var isSyncingCustomer = false
     @State private var customerPublicationOwner: CustomerPublicationWorkflow?
     @State private var showingDeleteConfirmation = false
@@ -3800,6 +3814,7 @@ private struct CustomerEditorView: View {
                 TextField("Billing / Default Address", text: $address, axis: .vertical)
                     .lineLimit(2...3)
                     .disabled(!canEditCustomerRecords)
+                    .accessibilityIdentifier("CustomerRecordAddress")
                 TextField("Email", text: $email)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
@@ -3807,6 +3822,7 @@ private struct CustomerEditorView: View {
                 TextField("Phone", text: $phone)
                     .keyboardType(.phonePad)
                     .disabled(!canEditCustomerRecords)
+                    .accessibilityIdentifier("CustomerRecordPhone")
                 Section("Contact Preferences") {
                     Picker("Preferred Contact", selection: $preferredContactMethod) {
                         ForEach(CustomerContactMethod.allCases) { method in
@@ -4415,24 +4431,18 @@ private struct CustomerEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if canEditCustomerRecords {
-                    Button("Save") {
-                        customer.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        customer.address = address.nilIfBlank
-                        customer.email = email.nilIfBlank
-                        customer.phone = phone.nilIfBlank
-                        customer.allowsTransactionalEmail = allowsTransactionalEmail
-                        customer.allowsServiceText = allowsServiceText
-                        customer.allowsMarketing = allowsMarketing
-                        customer.preferredContactMethod = preferredContactMethod
-                        customer.communicationConsentUpdatedAt = Date()
-                        dismiss()
-                    }
+                    Button("Save") { requestCustomerSave() }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
                         Button("Done") { dismiss() }
                     }
                 }
             }
+            .modifier(CustomerRecordSaveAlerts(
+                locationInQuestion: $serviceLocationNeedingChoice,
+                failure: $customerSaveFailure,
+                onChoice: saveCustomerRecord(updating:)
+            ))
             .confirmationDialog("Remove this customer from the app?", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
                 Button("Remove Customer and Local Records", role: .destructive) {
                     deleteCustomer()
@@ -5350,6 +5360,7 @@ private struct CustomerEditorView: View {
             modelContext.insert(attachment)
             agreement.linkGeneratedDocument(attachment.id)
             try modelContext.save()
+            AutomaticGoogleDriveArchive.shared.wakeAfterSave(attachment, context: modelContext)
             syncMaintenanceAgreementDocumentIfPossible(attachment, data: data)
         } catch {
             customerActionMessage = "Agreement saved, but its PDF could not be generated: \(error.localizedDescription)"
@@ -6179,6 +6190,39 @@ private struct CustomerEditorView: View {
         }
     }
 
+    private var customerRecordEdit: CustomerRecordEdit {
+        CustomerRecordEdit(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            address: address.nilIfBlank,
+            email: email.nilIfBlank,
+            phone: phone.nilIfBlank,
+            allowsTransactionalEmail: allowsTransactionalEmail,
+            allowsServiceText: allowsServiceText,
+            allowsMarketing: allowsMarketing,
+            preferredContactMethod: preferredContactMethod
+        )
+    }
+
+    private func requestCustomerSave() {
+        guard canEditCustomerRecords else { return }
+        if let location = customerRecordEdit.outdatedPrimaryLocation(for: customer, in: serviceLocations) {
+            serviceLocationNeedingChoice = location
+        } else {
+            saveCustomerRecord(updating: nil)
+        }
+    }
+
+    private func saveCustomerRecord(updating location: CustomerServiceLocation?) {
+        guard canEditCustomerRecords else { return }
+        do {
+            try customerRecordEdit.save(to: customer, updating: location, context: modelContext)
+            dismiss()
+        } catch {
+            customerActionMessage = "Your last changes were not saved."
+            customerSaveFailure = "Your changes are still on this screen. Try Save again. \(error.localizedDescription)"
+        }
+    }
+
     private func saveServiceLocation() {
         guard canEditCustomerRecords else { return }
         let trimmedAddress = newServiceLocationAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6220,7 +6264,15 @@ private struct CustomerEditorView: View {
         if newServiceLocationIsPrimary || customerServiceLocations.filter({ $0.id != location.id && $0.isActive }).isEmpty {
             CustomerServiceLocationPolicy.setPrimary(location, among: customerServiceLocations + [location])
         }
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            // Keep the editor open on this same location, so another attempt
+            // saves it instead of finding a duplicate address.
+            editingServiceLocationID = location.id
+            customerActionMessage = "Could not save this service location. Try again. \(error.localizedDescription)"
+            return
+        }
         customerActionMessage = "Saved service location \(location.displayName)."
         resetServiceLocationEditor()
     }

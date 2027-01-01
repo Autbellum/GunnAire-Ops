@@ -52,6 +52,11 @@ transport is not proof that every higher-level customer path is complete.
   only, never a new dispatch.
 - `POST /api/customer-publications/{id}/cancel` with `{}`: cancel only `reserved`.
 
+- `POST /api/customer-publications/update`: exact `companyID`, `realmID`,
+  `environment`, `localCustomerID`, `providerID`, `expected` and `desired`
+  contact details (`name`, `phone`, `email`, `address`) of a customer already
+  linked to QuickBooks.
+
 Every operation requires a current opaque application session, an active server
 administrator, the exact server company and QBO realm/environment, and the
 original authorization grant. Role/grant checks repeat after provider reads and
@@ -60,10 +65,23 @@ and shared deployment tokens cannot authorize the contract.
 
 Payloads allow only DisplayName, PrimaryPhone, PrimaryEmailAddr and the existing
 single-Line1 billing address. No Balance, Id, SyncToken, parent/job reassignment,
-arbitrary URL, financial field or update/delete action is accepted. The server
+arbitrary URL, financial field or delete action is accepted. The server
 owns `Notes: GunnAireCustomerID:<local UUID>` on its new creates. Names/contact
-formats and provider limits are validated before reservation. Customer update,
-merge, hierarchy and structured multi-line address support remain separate work.
+formats and provider limits are validated before reservation. Customer merge and hierarchy
+remain separate work.
+
+An update reads the live customer first. If it already has the desired details,
+nothing is sent, so a retry after a lost response is safe. If it differs from
+`expected`, the request stops with `customer_changed`. Otherwise only the changed
+details are sent, as a sparse update at the `SyncToken` just read, and success is
+reported only when QuickBooks returns the desired details. An ordinary US address
+is split into street, city, state and ZIP; any other text stays whole in the first
+line, and every other part QuickBooks held is cleared. A removed detail is refused.
+A saved link to a different customer is refused. A customer linked before the
+server kept links has none to check, and the app's own link is used. Dispatch and
+confirmation are audited without contact details. Whether live QuickBooks clears
+an address part sent as an empty string has not been checked against a real
+company; if it does not, the update is reported as unconfirmed, not as saved.
 
 Encrypted, canonically hashed immutable intents retain their original stable
 `ga-customer-<UUID>` request ID. A unique open-intent index serializes one local
